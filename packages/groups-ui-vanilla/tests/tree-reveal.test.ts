@@ -95,9 +95,41 @@ describe('renderTree view state from outside', () => {
     expect(selectedRows()).toHaveLength(1);
   });
 
-  it('a stale key or path is harmless', () => {
+  it('a path that leads nowhere changes nothing and returns false', () => {
     const t = renderTree(container, build(), { initialExpanded: ['gone\u0000away'] });
-    t.reveal([id('nope'), id('nothing')]);
+    t.select(id('note'));
+    const before = { e: t.expanded(), s: t.selected(), html: container.innerHTML };
+    expect(t.reveal([id('nope'), id('nothing')])).toBe(false);
+    expect(t.reveal([id('research'), id('note')])).toBe(false); // right root, no such edge
+    expect(t.reveal([])).toBe(false);
+    expect({ e: t.expanded(), s: t.selected(), html: container.innerHTML }).toEqual(before);
     expect(rows().filter((r) => r.tabIndex === 0)).toHaveLength(1);
+  });
+
+  it('reveal returns true, and a root path just selects', () => {
+    const t = renderTree(container, build());
+    expect(t.reveal([id('leisure')])).toBe(true);
+    expect(t.selected()).toBe('leisure');
+    expect(t.expanded()).toEqual([]);
+  });
+
+  it('ArrowDown continues from the revealed row', () => {
+    const t = renderTree(container, build());
+    t.reveal([id('leisure'), id('note')]);
+    const note = rows().find((r) => r.dataset.nodeId === 'note')!;
+    note.focus();
+    note.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+    expect((document.activeElement as HTMLElement).dataset.nodeId).toBe('reading');
+  });
+
+  it('select moves the tab stop to the selected row; initialSelected restores it on a remount', () => {
+    const t = renderTree(container, build());
+    t.select(id('leisure'));
+    expect(rows().find((r) => r.tabIndex === 0)!.dataset.nodeId).toBe('leisure');
+    const kept = t.selected()!;
+    t.destroy();
+    const next = renderTree(container, build(), { initialSelected: kept });
+    expect(next.selected()).toBe('leisure');
+    expect(container.querySelectorAll('.is-selected')).toHaveLength(1);
   });
 });

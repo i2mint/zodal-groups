@@ -47,7 +47,7 @@ renderTree(el, groups, {
 - `renderLabel(row, el)`: fill the empty `.zg-label` span yourself. Wins over `subtitle`. Buttons, links and inputs you put there keep their own clicks and keys. The accessible name stays `row.aria.label` (which says "also in N other groups") unless you pass `ariaLabel(row)`.
 - `draggable` (default `true`): drag-and-drop where the pointer is fine; never on touch. `false` turns it off.
 - `label`: the tree's accessible name.
-- View state from outside: `tree.reveal(path)` expands the ancestors, selects the node, makes it the tab stop and scrolls it into view (no `onSelect`: you asked for it); `tree.select(nodeId | undefined)`; `tree.expanded()` and `tree.selected()` read the state. Rebuilt your `Groups`? Mount the new tree with `initialExpanded: old.expanded()` and call `select(old.selected())`.
+- View state from outside: `tree.reveal(path)` expands the ancestors, selects the node, makes it the tab stop and scrolls it into view (no `onSelect`: you asked for it); `tree.select(nodeId | undefined)`; `tree.expanded()` and `tree.selected()` read the state. Rebuilt your `Groups`? Mount the new tree with `initialExpanded: old.expanded()` and `initialSelected: old.selected()`. `reveal` returns `false` (changing nothing) for a path that leads nowhere.
 - Keyboard (WAI-ARIA tree pattern): one tab stop (the focused row, else the selected one, else the first), Up/Down move, Right expands or goes to the first child, Left collapses or goes to the parent, Home/End, Enter/Space activate.
 
 ## renderGroupChips
