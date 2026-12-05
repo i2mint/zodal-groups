@@ -30,7 +30,7 @@
  */
 
 import type { Groups, NodeId } from '@zodal/groups-core';
-import { toggleExpanded } from '@zodal/groups-core';
+import { expandedForPath, pathKeyOf, toggleExpanded } from '@zodal/groups-core';
 import { resolveDrop, applyDrop, toTreeRows, type ResolveDropOptions, type TreeRow } from '@zodal/groups-ui';
 import { FINE_POINTER, mediaMatches } from './media.js';
 
@@ -78,11 +78,35 @@ export interface TreeRendererOptions {
   readonly ariaLabel?: (row: TreeRow) => string;
   /** The tree's own accessible name. */
   readonly label?: string;
+  /**
+   * The `pathKey`s of the rows to start expanded: pass what `expanded()` returned from the tree you
+   * are replacing, so a remount (the host rebuilt its `Groups`) keeps the view's expansion. Keys
+   * that no longer lead anywhere are harmless.
+   */
+  readonly initialExpanded?: Iterable<string>;
+  /** The node to start selected (what `selected()` returned from the tree you are replacing). */
+  readonly initialSelected?: NodeId;
 }
 
 export interface TreeRenderer {
   /** Re-render from the current model + view state. */
   render(): void;
+  /**
+   * Show a node from outside (a command, a saved view, a breadcrumb): expand the ancestors along
+   * `path`, select its last node, make it the tab stop and scroll it into view. Moves focus only if
+   * the tree already had it. Does not call `onSelect` or `onToggle`: the host asked for this.
+   * Returns `false`, changing nothing, when the path leads nowhere in this tree (a stale scope).
+   */
+  reveal(path: readonly NodeId[]): boolean;
+  /**
+   * Select a node (`undefined` clears), wherever it appears; the tab stop moves to its first visible
+   * row. Does not expand, scroll or call `onSelect`.
+   */
+  select(nodeId: NodeId | undefined): void;
+  /** The `pathKey`s of the expanded rows, to hand to `initialExpanded` of the next tree. */
+  expanded(): string[];
+  /** The selected node, if any. */
+  selected(): NodeId | undefined;
   destroy(): void;
   readonly element: HTMLElement;
 }
@@ -101,8 +125,8 @@ export function renderTree<P>(
 ): TreeRenderer {
   const { showOtherParents = true, draggable = true, groupActivate = 'toggle' } = options;
 
-  let expanded = new Set<string>();
-  let selected = new Set<NodeId>();
+  let expanded = new Set<string>(options.initialExpanded ?? []);
+  let selected = new Set<NodeId>(options.initialSelected === undefined ? [] : [options.initialSelected]);
   /** The row holding the tab stop, by PATH (two appearances of a node are two stops). */
   let focusKey: string | null = null;
   let dragging: TreeRow | null = null;
@@ -365,6 +389,32 @@ export function renderTree<P>(
 
   return {
     render,
+    reveal(path) {
+      if (!path.length) return false;
+      const key = pathKeyOf(path);
+      const prev = { expanded, selected, focusKey };
+      expanded = new Set([...expanded, ...expandedForPath(path)]);
+      selected = new Set([path[path.length - 1]!]);
+      focusKey = key;
+      render();
+      const row = rowElements.get(key);
+      if (!row) {
+        // The path leads nowhere here: leave the view as it was.
+        ({ expanded, selected, focusKey } = prev);
+        render();
+        return false;
+      }
+      // jsdom (and very old browsers) have no scrollIntoView.
+      row.scrollIntoView?.({ block: 'nearest' });
+      return true;
+    },
+    select(nodeId) {
+      selected = new Set(nodeId === undefined ? [] : [nodeId]);
+      if (nodeId !== undefined) focusKey = rows.find((r) => r.nodeId === nodeId)?.key ?? focusKey;
+      render();
+    },
+    expanded: () => [...expanded],
+    selected: () => [...selected][0],
     element: root,
     destroy: () => root.remove(),
   };
