@@ -137,6 +137,7 @@ export async function execute<T extends Record<string, unknown>>(
     units = units.filter((x) => x !== u);
   };
   const drop = (u: Unit<T>, f: FailureInfo): void => {
+    if (!units.includes(u)) return; // already gone with a linked unit
     const others = linked(u);
     failed.push({ id: u.id, ...f });
     for (const o of others) failed.push({ id: o.id, ...f, reason: `Not done together with '${u.id}': ${f.reason}` });
@@ -272,7 +273,7 @@ export async function execute<T extends Record<string, unknown>>(
    */
   const abandon = async (entries: ReadonlyArray<readonly [Unit<T>, FailureInfo]>, groupFailure?: FailureInfo): Promise<void> => {
     // Units that stand with a failed one are undone with it (their own writes included).
-    const withLinked = entries.flatMap(([u, f]) => [[u, f] as const, ...linked(u).filter((o) => !entries.some(([e]) => e === o)).map((o) => [o, f] as const)]);
+    const withLinked = entries.flatMap(([u, f]) => [[u, f] as const, ...linked(u).filter((o) => !entries.some(([e]) => e === o)).map((o) => [o, { ...f, reason: `Not done together with '${u.id}': ${f.reason}` }] as const)]);
     entries = withLinked;
     const us = entries.map(([u]) => u);
     const everything = groupLevel || units.every((u) => us.includes(u));
@@ -571,6 +572,8 @@ export async function execute<T extends Record<string, unknown>>(
     shared,
     expect,
     ...(Object.keys(expectEdges).length ? { expectEdges } : {}),
+    // Undoing a linked pair is all-or-nothing too (the pair may be partly gone since).
+    ...(plan.together && plan.together.filter((id) => items.has(id)).length > 1 ? { together: plan.together.filter((id) => items.has(id)) } : {}),
   };
 
   // A group operation names its group as succeeded iff the group-level change applied (no member was left behind).

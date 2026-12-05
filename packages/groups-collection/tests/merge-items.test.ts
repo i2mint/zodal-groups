@@ -4,6 +4,7 @@
  */
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { createMemoryGroupStore, makeEdge, nodeId } from '@zodal/groups-core';
 import { createInMemoryProvider } from '@zodal/store';
 import { defineTaggedCollection, type TaggedCollection } from '../src/index.js';
 import { BACKINGS, flakyProvider, groupsOf, items, state, type Backing, type Item } from './helpers.js';
@@ -65,8 +66,9 @@ for (const { name, make } of BACKINGS) {
   });
 }
 
+const embeddedTags = { tags: { edges: { embedded: 'tags' } } } as const;
+
 describe('mergeItems — failures and spaces', () => {
-  const embeddedTags = { tags: { edges: { embedded: 'tags' } } } as const;
 
   it('a failing delete leaves the survivor as it was', async () => {
     const { provider, failing } = flakyProvider(items());
@@ -121,5 +123,39 @@ describe('mergeItems — failures and spaces', () => {
     expect(groupsOf(tc, 'a', 'tags')).toEqual(['work']); // b's 'urgent' did not come along
     expect(groupsOf(tc, 'b', 'tags')).toEqual([]);
     await expect(tc.mergeItems('a', 'c', { spaces: ['nope'] })).rejects.toThrow(/Unknown space/);
+  });
+
+  it('both records missing: each is reported once', async () => {
+    const tc = defineTaggedCollection<Item>({ provider: createInMemoryProvider(items()), spaces: embeddedTags });
+    const r = await tc.mergeItems('x', 'y');
+    expect(r.failed.map((f) => f.id).sort()).toEqual(['x', 'y']);
+  });
+
+  it('an ordered store with unranked members merges, ranking the survivor after the existing members', async () => {
+    const store = createMemoryGroupStore({ profile: 'polyhierarchy', overrides: { ordered: true } });
+    const seed = (parent: string, child: string) => makeEdge(parent, child);
+    await store.apply({ added: [seed('g', 'a'), seed('g', 'other'), seed('h', 'a')] } as never);
+    const tc = defineTaggedCollection<Item>({ provider: createInMemoryProvider(items()), spaces: { tags: { edges: store } } });
+    const start = await state(tc);
+    const r = await tc.mergeItems('a', 'c');
+    expect(r.failed).toEqual([]);
+    expect(groupsOf(tc, 'c')).toEqual(['g', 'h']);
+    expect(groupsOf(tc, 'a')).toEqual([]);
+    const undo = await tc.revert(r.inverse);
+    expect(undo.failed).toEqual([]);
+    expect(await state(tc)).toEqual(start);
+    expect(nodeId('g')).toBe('g');
+  });
+
+  it('an undo is all-or-nothing: if the deleted record came back since, the survivor keeps the union', async () => {
+    const tc = defineTaggedCollection<Item>({ provider: createInMemoryProvider(items()), spaces: embeddedTags });
+    const r = await tc.mergeItems('a', 'c');
+    expect(r.inverse.together).toEqual(['c', 'a']);
+    await tc.create({ id: 'a', title: 'Again' });
+    const mid = await state(tc);
+    const undo = await tc.revert(r.inverse);
+    expect(undo.ok).toBe(false);
+    expect(await state(tc)).toEqual(mid);
+    expect(groupsOf(tc, 'c')).toEqual(['work']);
   });
 });

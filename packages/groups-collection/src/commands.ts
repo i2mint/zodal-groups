@@ -69,7 +69,7 @@ export const operations: readonly OperationDefinition[] = Object.freeze([
   { name: 'bulkTag', label: 'Edit groups', scope: 'selection', icon: 'tags' },
   { name: 'removeFromGroup', label: 'Remove from this group', scope: 'item', icon: 'x' },
   { name: 'deleteItem', label: 'Delete item', scope: 'item', icon: 'trash-2', variant: 'destructive', confirm: true },
-  { name: 'mergeItems', label: 'Merge items', scope: 'item', icon: 'merge', variant: 'destructive', confirm: true },
+  { name: 'mergeItems', label: 'Merge items', scope: 'selection', icon: 'merge', variant: 'destructive', confirm: true },
   { name: 'renameGroup', label: 'Rename group', scope: 'collection', icon: 'pencil' },
   { name: 'mergeGroups', label: 'Merge groups', scope: 'collection', icon: 'merge' },
   { name: 'moveInGroup', label: 'Move within group', scope: 'item', icon: 'arrow-up-down' },
