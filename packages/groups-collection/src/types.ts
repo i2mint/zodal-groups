@@ -179,6 +179,8 @@ export interface CollectionInverse<T> {
    * them. `revert` refuses (`conflict`) to restore one that was removed or changed since.
    */
   readonly expectEdges?: Readonly<Record<string, readonly Edge[]>>;
+  /** Ids of items that are undone together or not at all (the two records of a `mergeItems`). */
+  readonly together?: readonly string[];
 }
 
 export interface OperationResult<T> {
@@ -260,6 +262,11 @@ export interface CreateOptions {
   readonly groups?: readonly string[] | Readonly<Record<string, readonly string[]>>;
 }
 
+export interface MergeItemsOptions {
+  /** The spaces whose memberships carry over to the survivor. Default: every space. */
+  readonly spaces?: readonly string[];
+}
+
 /** The facade. Every write is serialized per instance and returns an {@link OperationResult}. */
 export interface TaggedCollection<T extends Record<string, unknown>> {
   readonly provider: DataProvider<T>;
@@ -302,6 +309,14 @@ export interface TaggedCollection<T extends Record<string, unknown>> {
   renameGroup(group: string, name: string, options?: RenameOptions): Promise<OperationResult<T>>;
   /** "`todo` and `to-do` are the same tag": re-point `from`'s memberships to `into`, then delete `from`. */
   mergeGroups(from: string, into: string, options?: SpaceOption): Promise<OperationResult<T>>;
+  /**
+   * "These two records are the same item": `into` (the survivor, keeping its own fields) gets the
+   * union of both records' memberships, in every space or the named `spaces`, and `from` is deleted
+   * with its remaining edges. One operation, one inverse; profile and family rules are checked before
+   * any write, and if either record cannot be written, neither is. Only memberships carry over (an
+   * associative link such as `related` leaves with `from`).
+   */
+  mergeItems(from: string, into: string, options?: MergeItemsOptions): Promise<OperationResult<T>>;
   /** Ordered spaces: move `id` within `group` to just before or after another member (its rank only). */
   moveInGroup(id: string, group: string, options: MoveOptions): Promise<OperationResult<T>>;
 

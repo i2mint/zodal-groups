@@ -196,10 +196,12 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     group: string,
     kind: EdgeKind,
     position?: Position,
+    leaving: ReadonlySet<string> = new Set(),
   ): EdgeDelta => {
     const fresh = ids.filter((id) => !edgesInto(space, nodeId(id)).some((e) => e.parent === group && e.kind === kind));
     if (!isRanked(rt) || !fresh.length) return { added: fresh.map((id) => rt.mintEdge(group, id, kind)) };
-    const { ordered, reranked } = ranking(space, group, new Set(fresh));
+    // `leaving` members are going away in this same delta: not ranked, not re-added.
+    const { ordered, reranked } = ranking(space, group, new Set([...fresh, ...leaving]));
     let [lo, hi] = slot(ordered, position);
     const added = fresh.map((id) => {
       lo = orderBetween(lo, hi);
@@ -474,6 +476,45 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
       }));
     },
 
+    mergeItems(from, into, opts = {}) {
+      return run('mergeItems', () => {
+        if (String(from) === String(into)) throw new Error(`mergeItems: cannot merge '${from}' into itself.`);
+        const [f, survivor] = [String(from), String(into)];
+        // The spaces whose memberships are carried over; `from` leaves every space regardless.
+        const carried = new Set((opts.spaces ?? names).map((n) => runtime(n).name));
+        return {
+          operation: 'mergeItems',
+          // Together: if the survivor cannot take the memberships, the record is not deleted (and vice versa).
+          units: [{ id: survivor }, { id: f, record: { op: 'delete' } }],
+          together: [survivor, f],
+          spaces: [...runtimes.values()],
+          build: (rt, space, live) => {
+            if (!live.includes(f) || !live.includes(survivor)) return {};
+            const n = nodeId(f);
+            const node = space.nodes.get(n);
+            const sources = carried.has(rt.name)
+              ? edgesInto(space, n).filter((e) => isMembershipKind(space.profile, e.kind) && (rt.mode === 'store' || isRecordEdge(e)))
+              : [];
+            const seen = new Set<string>();
+            const added = sources.flatMap((e) => {
+              const key = `${e.parent}\u0000${e.kind}`;
+              if (seen.has(key)) return [];
+              seen.add(key);
+              const fresh = tagDelta(rt, space, [survivor], e.parent as string, e.kind, undefined, new Set([f]));
+              // The edge's own name (a store keeps it on the edge) goes with the membership.
+              if (e.label === undefined || rt.mode !== 'store') return [fresh];
+              return [{ ...fresh, added: (fresh.added ?? []).map((a) => (a.child === survivor && a.parent === e.parent ? { ...a, label: e.label } : a)) }];
+            });
+            const leaving: EdgeDelta = {
+              removed: edgesInto(space, n).map((e) => e.id),
+              ...(node && !edgesOf(space, n).length ? { removedNodes: [node as Node] } : {}),
+            };
+            return collectEmptied(rt, space, concatDeltas([leaving, ...added]));
+          },
+        };
+      });
+    },
+
     deleteGroup(group, opts = {}) {
       return run('deleteGroup', () => {
         const rt = runtime(opts.space);
@@ -739,6 +780,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
           }));
       },
       expectEdges: inverse.expectEdges ?? {},
+      ...(inverse.together ? { together: inverse.together } : {}),
       spaces,
       expect: inverse.expect ?? {},
       ...(inverse.items.length ? {} : { subject: (sharedNode?.id as string | undefined) ?? 'revert' }),

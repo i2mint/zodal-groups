@@ -60,6 +60,7 @@ export type {
   SetRuleOptions,
   SpaceConfig,
   SpaceEdges,
+  MergeItemsOptions,
   SpaceOption,
   TagOptions,
   TaggedCollection,

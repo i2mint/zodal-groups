@@ -62,6 +62,12 @@ export interface Plan<T> {
   /** Per space, edges that must still look like this (revert of a move): owned by `edge.child`. */
   readonly expectEdges?: Readonly<Record<string, readonly Edge[]>>;
   readonly subject?: string;
+  /**
+   * Ids of units that stand or fall together (a merge: the survivor's memberships and the record
+   * deleted). When one is dropped, for whatever reason, the others are dropped with it, and a write
+   * already made for them is undone, so a half-done merge is never left behind.
+   */
+  readonly together?: readonly string[];
 }
 
 export interface EngineContext<T> {
@@ -123,9 +129,19 @@ export async function execute<T extends Record<string, unknown>>(
 
   const ids = (): string[] => units.map((u) => u.id);
   const nothingLeft = (): boolean => (groupLevel ? failed.length > 0 : units.length === 0);
-  const drop = (u: Unit<T>, f: FailureInfo): void => {
+  const linked = (u: Unit<T>): Unit<T>[] =>
+    plan.together?.includes(u.id) ? units.filter((x) => x !== u && plan.together!.includes(x.id)) : [];
+  /** One unit out, with its own reason (`abandon` already lists a unit's linked ones itself). */
+  const dropOne = (u: Unit<T>, f: FailureInfo): void => {
     failed.push({ id: u.id, ...f });
     units = units.filter((x) => x !== u);
+  };
+  const drop = (u: Unit<T>, f: FailureInfo): void => {
+    if (!units.includes(u)) return; // already gone with a linked unit
+    const others = linked(u);
+    failed.push({ id: u.id, ...f });
+    for (const o of others) failed.push({ id: o.id, ...f, reason: `Not done together with '${u.id}': ${f.reason}` });
+    units = units.filter((x) => x !== u && !others.includes(x));
   };
   const dropAll = (f: FailureInfo): void => {
     for (const u of [...units]) drop(u, f);
@@ -256,6 +272,9 @@ export async function execute<T extends Record<string, unknown>>(
    * whole (their group-level part too).
    */
   const abandon = async (entries: ReadonlyArray<readonly [Unit<T>, FailureInfo]>, groupFailure?: FailureInfo): Promise<void> => {
+    // Units that stand with a failed one are undone with it (their own writes included).
+    const withLinked = entries.flatMap(([u, f]) => [[u, f] as const, ...linked(u).filter((o) => !entries.some(([e]) => e === o)).map((o) => [o, { ...f, reason: `Not done together with '${u.id}': ${f.reason}` }] as const)]);
+    entries = withLinked;
     const us = entries.map(([u]) => u);
     const everything = groupLevel || units.every((u) => us.includes(u));
     const problems = new Map<Unit<T> | 'group', string>();
@@ -283,7 +302,7 @@ export async function execute<T extends Record<string, unknown>>(
     }
     const withProblem = (f: FailureInfo, problem: string | undefined): FailureInfo =>
       problem ? { ...f, reason: `${f.reason} — and ${problem}`, inconsistent: true } : f;
-    for (const [u, f] of entries) drop(u, withProblem(f, problems.get(u)));
+    for (const [u, f] of entries) dropOne(u, withProblem(f, problems.get(u)));
     if (groupLevel && groupFailure) failed.push({ id: plan.subject ?? '', ...withProblem(groupFailure, problems.get('group')) });
   };
   const abandonAll = (f: FailureInfo): Promise<void> => abandon(units.map((u) => [u, f] as const), f);
@@ -441,8 +460,11 @@ export async function execute<T extends Record<string, unknown>>(
   if (!nothingLeft()) {
     patches = fieldPatches(plan, units, before, ids);
     for (const u of [...units]) {
+      if (!units.includes(u)) continue; // dropped with a linked unit that failed
       const outcome = await writeRecord(u, patches.get(u.id));
-      if (outcome !== true) drop(u, outcome);
+      if (outcome === true) continue;
+      if (linked(u).length) await abandon([[u, outcome]]);
+      else drop(u, outcome);
     }
   }
 
@@ -550,6 +572,8 @@ export async function execute<T extends Record<string, unknown>>(
     shared,
     expect,
     ...(Object.keys(expectEdges).length ? { expectEdges } : {}),
+    // Undoing a linked pair is all-or-nothing too (the pair may be partly gone since).
+    ...(plan.together && plan.together.filter((id) => items.has(id)).length > 1 ? { together: plan.together.filter((id) => items.has(id)) } : {}),
   };
 
   // A group operation names its group as succeeded iff the group-level change applied (no member was left behind).

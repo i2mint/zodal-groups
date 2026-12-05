@@ -56,6 +56,7 @@ Without `spaces`, you get one embedded space on a `groups` field — what `scope
 | `deleteItem(id)` | the record and its memberships in every space |
 | `deleteGroup(group)` | the group node and every edge touching it (tombstoned); the members stay |
 | `renameGroup(group, name, { by })` | `by: 'label'` sets the node's label (store spaces; the default there); `by: 'id'` re-ids it (embedded: the default — the field stores ids) |
+| `mergeItems(from, into, { spaces? })` | the survivor `into` gets the union of both records' memberships (every space, or the named ones), `from` is deleted; one inverse, and either both writes happen or neither |
 | `mergeGroups(from, into)` | re-point `from`'s memberships to `into` (no duplicates), delete `from` |
 | `tag(ids, group, { position: { before \| after } })`, `moveInGroup(id, group, { before \| after })` | ordered spaces (a `GroupStore` whose profile is `ordered`): place or move members by fractional rank (`orderBetween`); a plain `tag` appends |
 | `revert(inverse)` | apply an inverse; returns the inverse of that (a redo) |

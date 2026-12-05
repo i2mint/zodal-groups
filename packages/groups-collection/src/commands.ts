@@ -69,6 +69,7 @@ export const operations: readonly OperationDefinition[] = Object.freeze([
   { name: 'bulkTag', label: 'Edit groups', scope: 'selection', icon: 'tags' },
   { name: 'removeFromGroup', label: 'Remove from this group', scope: 'item', icon: 'x' },
   { name: 'deleteItem', label: 'Delete item', scope: 'item', icon: 'trash-2', variant: 'destructive', confirm: true },
+  { name: 'mergeItems', label: 'Merge items', scope: 'selection', icon: 'merge', variant: 'destructive', confirm: true },
   { name: 'renameGroup', label: 'Rename group', scope: 'collection', icon: 'pencil' },
   { name: 'mergeGroups', label: 'Merge groups', scope: 'collection', icon: 'merge' },
   { name: 'moveInGroup', label: 'Move within group', scope: 'item', icon: 'arrow-up-down' },
@@ -121,6 +122,7 @@ export const commandParams = {
   }),
   removeFromGroup: z.object({ id: z.string().min(1), group: z.string().min(1), space }),
   deleteItem: z.object({ id: z.string().min(1) }),
+  mergeItems: z.object({ from: z.string().min(1), into: z.string().min(1), spaces: z.array(z.string().min(1)).optional() }),
   renameGroup: z.object({ group: z.string().min(1), name: z.string().min(1), space, by: z.enum(['label', 'id']).optional() }),
   mergeGroups: z.object({ from: z.string().min(1), into: z.string().min(1), space }),
   moveInGroup: z.object({ id: z.string().min(1), group: z.string().min(1), before: z.string().min(1).optional(), after: z.string().min(1).optional(), space }),
@@ -168,6 +170,7 @@ export function createCommands<T extends Record<string, unknown>>(
       }),
     removeFromGroup: (p) => tc.removeFromGroup(p.id, p.group, p.space ? { space: p.space } : {}),
     deleteItem: (p) => tc.deleteItem(p.id),
+    mergeItems: (p) => tc.mergeItems(p.from, p.into, p.spaces ? { spaces: p.spaces } : {}),
     renameGroup: (p) => tc.renameGroup(p.group, p.name, { ...(p.space ? { space: p.space } : {}), ...(p.by ? { by: p.by } : {}) }),
     mergeGroups: (p) => tc.mergeGroups(p.from, p.into, p.space ? { space: p.space } : {}),
     moveInGroup: (p) => {
