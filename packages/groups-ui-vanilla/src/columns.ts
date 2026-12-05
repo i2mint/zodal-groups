@@ -11,6 +11,10 @@
  *
  * That is why the whole view state here is **one array** — the selection trail — where a tree needs
  * a `Set<pathKey>` of expansions plus a separate selection.
+ *
+ * Keyboard (WAI-ARIA listbox, matching `renderTree`): one tab stop per column (the selected row,
+ * else the first); ↑/↓/Home/End move within a column; → opens a group and moves into its column;
+ * ← goes back to the parent row; Enter/Space select.
  */
 
 import type { EdgeKind, Groups, NodeId, PathNode } from '@zodal/groups-core';
@@ -46,8 +50,14 @@ export function renderColumns<P>(
   root.className = 'zg-columns';
   container.appendChild(root);
 
+  /** The columns as last drawn, for the keyboard (which column and row a focused element is). */
+  let shown: ReturnType<Groups<P>['columns']> = [];
+  /** Where focus goes after the next draw; set by a key, so a click does not steal focus. */
+  let pendingFocus: { column: number; nodeId: NodeId } | null = null;
+
   const render = (): void => {
     const columns = groups.columns({ trail });
+    shown = columns;
     root.replaceChildren(
       ...columns.map((column, columnIndex) => {
         const ul = document.createElement('ul');
@@ -64,7 +74,11 @@ export function renderColumns<P>(
           const isSelected = trail[columnIndex] === row.nodeId;
           li.setAttribute('aria-selected', String(isSelected));
           if (isSelected) li.classList.add('is-selected');
-          li.tabIndex = isSelected ? 0 : -1;
+          // Roving tabindex: one tab stop per column, the selected row or else the first.
+          const stop = column.rows.some((r) => trail[columnIndex] === r.nodeId)
+            ? isSelected
+            : row === column.rows[0];
+          li.tabIndex = stop ? 0 : -1;
 
           const label = document.createElement('span');
           label.className = 'zg-label';
@@ -104,7 +118,87 @@ export function renderColumns<P>(
 
     // Keep the newest column in view — the standard column-browser behaviour.
     root.scrollLeft = root.scrollWidth;
+
+    if (pendingFocus) {
+      const { column, nodeId } = pendingFocus;
+      pendingFocus = null;
+      rowElementAt(column, nodeId)?.focus({ preventScroll: true });
+    }
   };
+
+  const rowElementAt = (columnIndex: number, nodeId: NodeId): HTMLElement | null => {
+    const ul = root.children[columnIndex];
+    if (!ul) return null;
+    for (const li of Array.from(ul.children) as HTMLElement[]) if (li.dataset.nodeId === nodeId) return li;
+    return null;
+  };
+
+  const focusRow = (columnIndex: number, nodeId: NodeId | undefined): void => {
+    if (!nodeId) return;
+    const el = rowElementAt(columnIndex, nodeId);
+    if (!el) return;
+    // Roving: this row becomes its column's tab stop.
+    for (const sib of Array.from(el.parentElement!.children) as HTMLElement[]) sib.tabIndex = sib === el ? 0 : -1;
+    el.focus();
+  };
+
+  // WAI-ARIA listbox keys (one listener; the row comes from the focused element), matching renderTree:
+  // ↑/↓ within a column, Home/End, → opens a group and moves into its column, ← goes back to the
+  // parent row, Enter/Space select. Only keys aimed at the row itself.
+  root.addEventListener('keydown', (e) => {
+    const el = e.target as HTMLElement;
+    if (!el.classList?.contains('zg-column-row')) return;
+    const columnIndex = Array.from(root.children).indexOf(el.parentElement as Element);
+    const rows = shown[columnIndex]?.rows;
+    const index = rows?.findIndex((r) => r.nodeId === el.dataset.nodeId) ?? -1;
+    const row = rows?.[index];
+    if (!rows || !row) return;
+    const select = (): void => {
+      trail = [...trail.slice(0, columnIndex), row.nodeId];
+      options.onSelect?.(row.nodeId, trail);
+    };
+    switch (e.key) {
+      case 'ArrowDown':
+        focusRow(columnIndex, rows[index + 1]?.nodeId);
+        break;
+      case 'ArrowUp':
+        focusRow(columnIndex, rows[index - 1]?.nodeId);
+        break;
+      case 'Home':
+        focusRow(columnIndex, rows[0]?.nodeId);
+        break;
+      case 'End':
+        focusRow(columnIndex, rows[rows.length - 1]?.nodeId);
+        break;
+      case 'ArrowRight': {
+        if (!row.hasChildren) break;
+        select();
+        const next = groups.columns({ trail })[columnIndex + 1]?.rows[0];
+        pendingFocus = next ? { column: columnIndex + 1, nodeId: next.nodeId } : { column: columnIndex, nodeId: row.nodeId };
+        render();
+        break;
+      }
+      case 'ArrowLeft': {
+        if (columnIndex === 0) break;
+        const parent = trail[columnIndex - 1];
+        if (!parent) break;
+        trail = trail.slice(0, columnIndex); // un-select this column; the parent stays selected
+        pendingFocus = { column: columnIndex - 1, nodeId: parent };
+        render();
+        break;
+      }
+      case 'Enter':
+      case ' ':
+        select();
+        pendingFocus = { column: columnIndex, nodeId: row.nodeId };
+        render();
+        break;
+      default:
+        return;
+    }
+    e.preventDefault();
+    e.stopPropagation();
+  });
 
   const attachDrag = (li: HTMLLIElement, row: PathNode, parent?: NodeId): void => {
     li.draggable = true;
