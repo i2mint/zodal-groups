@@ -138,6 +138,26 @@ describe('setGroups: what the model no longer has', () => {
     expect(focused()).toBe('art');
   });
 
+  it('the tree stays open, selected and focused when a root gains a parent', () => {
+    const el = mount();
+    const tree = renderTree(el, model());
+    tree.reveal([id('music'), id('rock'), id('stones')]);
+    row(el, 'stones').focus();
+
+    tree.setGroups(model({ extra: [['library', 'music']] }));
+
+    expect(rowIds(el)).toEqual(expect.arrayContaining(['library', 'music', 'rock', 'stones']));
+    expect(tree.selected()).toBe('stones');
+    expect(focused()).toBe('stones');
+  });
+
+  it('the tree does not open a new parent over a collapsed, unused former root', () => {
+    const el = mount();
+    const tree = renderTree(el, model());
+    tree.setGroups(model({ extra: [['library', 'music']] }));
+    expect(tree.expanded()).toEqual([]);
+  });
+
   it('columns say where the trail was cut', () => {
     const columns = renderColumns(mount(), model());
     columns.reveal([id('music'), id('rock'), id('stones')]);
