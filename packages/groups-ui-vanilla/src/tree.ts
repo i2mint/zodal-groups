@@ -30,7 +30,7 @@
  */
 
 import type { Groups, NodeId } from '@zodal/groups-core';
-import { expandedForPath, pathKeyOf, toggleExpanded } from '@zodal/groups-core';
+import { expandedForPath, pathFromKey, pathKeyOf, toggleExpanded } from '@zodal/groups-core';
 import { resolveDrop, applyDrop, toTreeRows, type ResolveDropOptions, type TreeRow } from '@zodal/groups-ui';
 import { FINE_POINTER, mediaMatches } from './media.js';
 
@@ -394,15 +394,40 @@ export function renderTree<P>(
     });
   };
 
+  /**
+   * A top-level node that gained a parent is now reached through it, so every path key starting at
+   * it is stale. Lead those keys from a root, and open the new ancestors of whatever was open,
+   * focused or selected under it.
+   */
+  const rekeyUnderNewParents = (selectedKeys: readonly string[]): void => {
+    const top = new Set(toTreeRows(groups, { expanded: new Set(), selected }).map((r) => r.nodeId));
+    const opened = new Set<string>();
+    const rekey = (key: string, { open = true } = {}): string => {
+      const [first, ...rest] = pathFromKey(key);
+      if (first === undefined || top.has(first) || !groups.space.nodes.has(first)) return key;
+      const route = groups.path(first)?.path;
+      if (!route) return key;
+      if (open) for (const ancestor of expandedForPath(route)) opened.add(ancestor);
+      return pathKeyOf([...route, ...rest]);
+    };
+    const kept = [...expanded].map((key) => rekey(key));
+    // A tab stop nobody is on is not worth opening anything for.
+    if (focusKey) focusKey = rekey(focusKey, { open: root.contains(document.activeElement) });
+    selectedKeys.forEach((key) => rekey(key)); // for the ancestors it opens
+    expanded = new Set([...kept, ...opened]);
+  };
+
   render();
 
   return {
     render,
     setGroups(next) {
+      const selectedKeys = rows.filter((r) => r.selected).map((r) => r.key);
       groups = next; // every listener reads the variable, so rows drawn from now on use it
       // A node the model no longer has is not selected, and must not come back selected later.
       selected = new Set([...selected].filter((n) => next.space.nodes.has(n)));
       dragging = null; // a drag started on the old model must not be applied to the new one
+      rekeyUnderNewParents(selectedKeys);
       render();
     },
     reveal(path) {
