@@ -88,9 +88,15 @@ export interface TreeRendererOptions {
   readonly initialSelected?: NodeId;
 }
 
-export interface TreeRenderer {
+export interface TreeRenderer<P = unknown> {
   /** Re-render from the current model + view state. */
   render(): void;
+  /**
+   * Show another model (the host rebuilt its `Groups`) in the same tree: expansion, selection, the
+   * tab stop and focus are kept, so nothing remounts under the user's hands. A focused row the new
+   * model no longer has hands focus to the selected row, else the first.
+   */
+  setGroups(groups: Groups<P>): void;
   /**
    * Show a node from outside (a command, a saved view, a breadcrumb): expand the ancestors along
    * `path`, select its last node, make it the tab stop and scroll it into view. Moves focus only if
@@ -122,7 +128,7 @@ export function renderTree<P>(
   container: HTMLElement,
   groups: Groups<P>,
   options: TreeRendererOptions = {},
-): TreeRenderer {
+): TreeRenderer<P> {
   const { showOtherParents = true, draggable = true, groupActivate = 'toggle' } = options;
 
   let expanded = new Set<string>(options.initialExpanded ?? []);
@@ -389,6 +395,11 @@ export function renderTree<P>(
 
   return {
     render,
+    setGroups(next) {
+      groups = next; // every listener reads the variable, so rows drawn from now on use it
+      dragging = null; // a drag started on the old model must not be applied to the new one
+      render();
+    },
     reveal(path) {
       if (!path.length) return false;
       const key = pathKeyOf(path);

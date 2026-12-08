@@ -27,8 +27,14 @@ export interface ColumnsRendererOptions {
   readonly draggable?: boolean;
 }
 
-export interface ColumnsRenderer {
+export interface ColumnsRenderer<P = unknown> {
   render(): void;
+  /**
+   * Show another model (the host rebuilt its `Groups`) in the same columns: the trail is kept as far
+   * as it still leads somewhere, and so are the horizontal scroll and focus (a focused row that is
+   * gone hands focus to the tab stop of its column, or of the last column left). Calls no callback.
+   */
+  setGroups(groups: Groups<P>): void;
   /** Navigate to a node by its path — e.g. from a search result or a breadcrumb. */
   reveal(path: readonly NodeId[]): void;
   destroy(): void;
@@ -39,7 +45,7 @@ export function renderColumns<P>(
   container: HTMLElement,
   groups: Groups<P>,
   options: ColumnsRendererOptions = {},
-): ColumnsRenderer {
+): ColumnsRenderer<P> {
   const { draggable = true } = options;
 
   /** The entire view state of a column browser. One array. */
@@ -249,8 +255,33 @@ export function renderColumns<P>(
 
   render();
 
+  /** How much of the trail the model still has: each step a row of the column it was picked in. */
+  const livingTrail = (): NodeId[] => {
+    let kept: NodeId[] = [];
+    for (const nodeId of trail) {
+      if (!groups.columns({ trail: kept })[kept.length]?.rows.some((r) => r.nodeId === nodeId)) break;
+      kept = [...kept, nodeId];
+    }
+    return kept;
+  };
+
   return {
     render,
+    setGroups(next) {
+      const active = root.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
+      const row = active?.closest<HTMLElement>('.zg-column-row');
+      const column = row ? Array.from(root.children).indexOf(row.parentElement as Element) : -1;
+      const nodeId = row?.dataset.nodeId as NodeId | undefined;
+      const { scrollLeft } = root;
+      groups = next;
+      dragging = null; // a drag started on the old model must not be applied to the new one
+      trail = livingTrail();
+      render();
+      root.scrollLeft = scrollLeft;
+      if (column < 0) return;
+      if (nodeId !== undefined && rowElementAt(column, nodeId)) focusRow(column, nodeId);
+      else root.children[Math.min(column, root.children.length - 1)]?.querySelector<HTMLElement>('[tabindex="0"]')?.focus();
+    },
     element: root,
     reveal(path) {
       trail = [...path];
