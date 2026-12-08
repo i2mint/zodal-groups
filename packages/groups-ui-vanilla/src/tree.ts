@@ -94,7 +94,9 @@ export interface TreeRenderer<P = unknown> {
   /**
    * Show another model (the host rebuilt its `Groups`) in the same tree: expansion, selection, the
    * tab stop and focus are kept, so nothing remounts under the user's hands. A focused row the new
-   * model no longer has hands focus to the selected row, else the first.
+   * model no longer has hands focus to the selected row, else the first (the tree itself when it has
+   * no rows). Focus in a control you drew inside a row goes to the row. A removed node is no longer
+   * selected (`selected()` says so); no callback is called, and a drag in progress is dropped.
    */
   setGroups(groups: Groups<P>): void;
   /**
@@ -141,6 +143,7 @@ export function renderTree<P>(
   const root = document.createElement('ul');
   root.className = 'zg-tree';
   root.setAttribute('role', 'tree');
+  root.tabIndex = -1; // not a tab stop: where focus waits when a new model has no row to give it
   if (options.label) root.setAttribute('aria-label', options.label);
   container.appendChild(root);
 
@@ -165,7 +168,7 @@ export function renderTree<P>(
     }
     const canDrag = draggable && mediaMatches(FINE_POINTER);
     root.replaceChildren(...rows.map((row) => renderRow(row, canDrag)));
-    if (hadFocus && focusKey) rowElements.get(focusKey)?.focus({ preventScroll: true });
+    if (hadFocus) ((focusKey && rowElements.get(focusKey)) || root).focus({ preventScroll: true });
   };
 
   const toggle = (row: TreeRow): void => {
@@ -397,6 +400,8 @@ export function renderTree<P>(
     render,
     setGroups(next) {
       groups = next; // every listener reads the variable, so rows drawn from now on use it
+      // A node the model no longer has is not selected, and must not come back selected later.
+      selected = new Set([...selected].filter((n) => next.space.nodes.has(n)));
       dragging = null; // a drag started on the old model must not be applied to the new one
       render();
     },

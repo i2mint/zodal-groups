@@ -91,3 +91,48 @@ describe('renderColumns setGroups', () => {
     expect(columns.element.contains(document.activeElement)).toBe(true);
   });
 });
+
+describe('setGroups: what the model no longer has', () => {
+  const empty = () => defineGroups({ profile: 'polyhierarchy' });
+
+  it.each([
+    ['tree', renderTree],
+    ['columns', renderColumns],
+  ] as const)('%s keeps focus through an empty model and back', (_name, mountView) => {
+    const el = mount();
+    const view = mountView(el, model());
+    el.querySelector<HTMLElement>('[tabindex="0"][data-node-id]')!.focus();
+
+    view.setGroups(empty());
+    expect(document.activeElement).toBe(view.element);
+    view.setGroups(model());
+    expect(focused()).toBe('music');
+  });
+
+  it('a removed selection does not come back', () => {
+    const tree = renderTree(mount(), model(), { initialSelected: id('jazz') });
+    tree.setGroups(model({ without: ['jazz'] }));
+    expect(tree.selected()).toBeUndefined();
+    tree.setGroups(model());
+    expect(tree.selected()).toBeUndefined();
+  });
+
+  it('columns reach a former root through its new parent, focus following', () => {
+    const el = mount();
+    const columns = renderColumns(el, model());
+    columns.reveal([id('music'), id('rock')]);
+    row(el, 'rock').focus();
+
+    columns.setGroups(model({ extra: [['library', 'music']] }));
+
+    expect(columns.trail()).toEqual(['library', 'music', 'rock']);
+    expect(focused()).toBe('rock');
+  });
+
+  it('columns say where the trail was cut', () => {
+    const columns = renderColumns(mount(), model());
+    columns.reveal([id('music'), id('rock'), id('stones')]);
+    columns.setGroups(model({ without: ['rock'] }));
+    expect(columns.trail()).toEqual(['music']);
+  });
+});
