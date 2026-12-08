@@ -129,6 +129,15 @@ describe('setGroups: what the model no longer has', () => {
     expect(focused()).toBe('rock');
   });
 
+  it('columns keep focus on a root outside the trail when the trail moves right', () => {
+    const el = mount();
+    const columns = renderColumns(el, model({ extra: [['art', 'paint']] }));
+    columns.reveal([id('music'), id('rock')]);
+    row(el, 'art').focus();
+    columns.setGroups(model({ extra: [['art', 'paint'], ['library', 'music']] }));
+    expect(focused()).toBe('art');
+  });
+
   it('columns say where the trail was cut', () => {
     const columns = renderColumns(mount(), model());
     columns.reveal([id('music'), id('rock'), id('stones')]);

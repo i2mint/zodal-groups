@@ -292,7 +292,10 @@ export function renderColumns<P>(
       if (!active) return;
       const shift = head === undefined ? 0 : Math.max(0, trail.indexOf(head));
       const at = column < 0 ? 0 : column + shift;
-      if (nodeId !== undefined && rowElementAt(at, nodeId)) return focusRow(at, nodeId);
+      // A row outside the trail did not move with it: look where it was too.
+      for (const c of column < 0 ? [] : [at, column]) {
+        if (nodeId !== undefined && rowElementAt(c, nodeId)) return focusRow(c, nodeId);
+      }
       const stop = root.children[Math.min(at, root.children.length - 1)]?.querySelector<HTMLElement>('[tabindex="0"]');
       (stop ?? root).focus();
     },
