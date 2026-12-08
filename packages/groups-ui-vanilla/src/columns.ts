@@ -27,8 +27,17 @@ export interface ColumnsRendererOptions {
   readonly draggable?: boolean;
 }
 
-export interface ColumnsRenderer {
+export interface ColumnsRenderer<P = unknown> {
   render(): void;
+  /**
+   * Show another model (the host rebuilt its `Groups`) in the same columns: the trail is kept as far
+   * as it still leads somewhere (a first node that gained a parent is reached through it), and so are
+   * the horizontal scroll and focus (a focused row that is gone hands focus to the tab stop of its
+   * column, or of the last column left). Calls no callback: read `trail()` if you follow the selection.
+   */
+  setGroups(groups: Groups<P>): void;
+  /** The selection trail, root first: the whole view state. */
+  trail(): readonly NodeId[];
   /** Navigate to a node by its path — e.g. from a search result or a breadcrumb. */
   reveal(path: readonly NodeId[]): void;
   destroy(): void;
@@ -39,7 +48,7 @@ export function renderColumns<P>(
   container: HTMLElement,
   groups: Groups<P>,
   options: ColumnsRendererOptions = {},
-): ColumnsRenderer {
+): ColumnsRenderer<P> {
   const { draggable = true } = options;
 
   /** The entire view state of a column browser. One array. */
@@ -48,6 +57,7 @@ export function renderColumns<P>(
 
   const root = document.createElement('div');
   root.className = 'zg-columns';
+  root.tabIndex = -1; // not a tab stop: where focus waits when a new model has no row to give it
   container.appendChild(root);
 
   /** The columns as last drawn, for the keyboard (which column and row a focused element is). */
@@ -249,8 +259,44 @@ export function renderColumns<P>(
 
   render();
 
+  /** How much of the trail the model still has: each step a row of the column it was picked in. */
+  const livingTrail = (): NodeId[] => {
+    const [first, ...rest] = trail;
+    if (first === undefined) return [];
+    // A first node that gained a parent is no longer a root: lead to it from one.
+    const atRoot = groups.columns({ trail: [] })[0]?.rows.some((r) => r.nodeId === first);
+    const route = atRoot ? [first] : (groups.space.nodes.has(first) && groups.path(first)?.path) || [];
+    let kept: NodeId[] = [];
+    for (const nodeId of [...route, ...rest]) {
+      if (!groups.columns({ trail: kept })[kept.length]?.rows.some((r) => r.nodeId === nodeId)) break;
+      kept = [...kept, nodeId];
+    }
+    return kept;
+  };
+
   return {
     render,
+    setGroups(next) {
+      const active = root.contains(document.activeElement) ? (document.activeElement as HTMLElement) : null;
+      const row = active?.closest<HTMLElement>('.zg-column-row');
+      const column = row ? Array.from(root.children).indexOf(row.parentElement as Element) : -1;
+      const nodeId = row?.dataset.nodeId as NodeId | undefined;
+      const { scrollLeft } = root;
+      // Where the trail grew at its front, the focused row moved right by as many columns.
+      const head = trail[0];
+      groups = next;
+      dragging = null; // a drag started on the old model must not be applied to the new one
+      trail = livingTrail();
+      render();
+      root.scrollLeft = scrollLeft;
+      if (!active) return;
+      const shift = head === undefined ? 0 : Math.max(0, trail.indexOf(head));
+      const at = column < 0 ? 0 : column + shift;
+      if (nodeId !== undefined && rowElementAt(at, nodeId)) return focusRow(at, nodeId);
+      const stop = root.children[Math.min(at, root.children.length - 1)]?.querySelector<HTMLElement>('[tabindex="0"]');
+      (stop ?? root).focus();
+    },
+    trail: () => [...trail],
     element: root,
     reveal(path) {
       trail = [...path];

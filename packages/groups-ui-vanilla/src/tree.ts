@@ -88,9 +88,17 @@ export interface TreeRendererOptions {
   readonly initialSelected?: NodeId;
 }
 
-export interface TreeRenderer {
+export interface TreeRenderer<P = unknown> {
   /** Re-render from the current model + view state. */
   render(): void;
+  /**
+   * Show another model (the host rebuilt its `Groups`) in the same tree: expansion, selection, the
+   * tab stop and focus are kept, so nothing remounts under the user's hands. A focused row the new
+   * model no longer has hands focus to the selected row, else the first (the tree itself when it has
+   * no rows). Focus in a control you drew inside a row goes to the row. A removed node is no longer
+   * selected (`selected()` says so); no callback is called, and a drag in progress is dropped.
+   */
+  setGroups(groups: Groups<P>): void;
   /**
    * Show a node from outside (a command, a saved view, a breadcrumb): expand the ancestors along
    * `path`, select its last node, make it the tab stop and scroll it into view. Moves focus only if
@@ -122,7 +130,7 @@ export function renderTree<P>(
   container: HTMLElement,
   groups: Groups<P>,
   options: TreeRendererOptions = {},
-): TreeRenderer {
+): TreeRenderer<P> {
   const { showOtherParents = true, draggable = true, groupActivate = 'toggle' } = options;
 
   let expanded = new Set<string>(options.initialExpanded ?? []);
@@ -135,6 +143,7 @@ export function renderTree<P>(
   const root = document.createElement('ul');
   root.className = 'zg-tree';
   root.setAttribute('role', 'tree');
+  root.tabIndex = -1; // not a tab stop: where focus waits when a new model has no row to give it
   if (options.label) root.setAttribute('aria-label', options.label);
   container.appendChild(root);
 
@@ -159,7 +168,7 @@ export function renderTree<P>(
     }
     const canDrag = draggable && mediaMatches(FINE_POINTER);
     root.replaceChildren(...rows.map((row) => renderRow(row, canDrag)));
-    if (hadFocus && focusKey) rowElements.get(focusKey)?.focus({ preventScroll: true });
+    if (hadFocus) ((focusKey && rowElements.get(focusKey)) || root).focus({ preventScroll: true });
   };
 
   const toggle = (row: TreeRow): void => {
@@ -389,6 +398,13 @@ export function renderTree<P>(
 
   return {
     render,
+    setGroups(next) {
+      groups = next; // every listener reads the variable, so rows drawn from now on use it
+      // A node the model no longer has is not selected, and must not come back selected later.
+      selected = new Set([...selected].filter((n) => next.space.nodes.has(n)));
+      dragging = null; // a drag started on the old model must not be applied to the new one
+      render();
+    },
     reveal(path) {
       if (!path.length) return false;
       const key = pathKeyOf(path);
