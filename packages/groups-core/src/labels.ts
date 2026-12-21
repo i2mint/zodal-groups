@@ -1,0 +1,502 @@
+/**
+ * `@zodal/groups-core/labels` — a label scheme stored as membership edges.
+ *
+ * `@zodal/ui/logic` has a small label model for triage lists: a label is a path (`archive/done`),
+ * an item holds a flat array of its most specific labels, and families may exclude each other
+ * (`slot`). It deliberately knows nothing of this package. This module is the seam between them,
+ * so the two stay one model: the labels ARE membership edges, and the flat list is the reading.
+ *
+ * | Label scheme                          | Groups                                                        |
+ * |---------------------------------------|---------------------------------------------------------------|
+ * | family `archive`, label `archive/done`| node `archive`, its child node `archive/done` (one closure level) |
+ * | `slot` shared by several families     | a root `slot:<name>` with `FamilyRule.maxPerItem: 1`, the families as its values |
+ * | free label, mark                      | a child of the one root `labels:free`                         |
+ * | an item's `labels: string[]`          | the item's direct edges into label nodes (specific only)      |
+ * | `save(id, labels)`                    | one `EdgeDelta`: the difference, applied to a `GroupStore`    |
+ *
+ * **Which nodes are labels.** Every node this module creates carries `payload: { zodalLabel: true }`,
+ * and a node the scheme names is a label too. A node is never taken for a label by the look of its
+ * id (an item `archive/123` filed under `archive` is an item), and an item whose id is a label's, a
+ * slot root or the free root is refused. A family dropped from the scheme keeps its marked nodes, so
+ * the labels filed under it stay readable.
+ *
+ * The scheme is read STRUCTURALLY (`LabelSchemeLike`): a `LabelScheme` from `@zodal/ui/logic` fits,
+ * and this package stays free of `@zodal/ui`. Pure functions first (`labelsOf`, `labelItemDelta`),
+ * then `createLabelBinding`, which hands a label controller its `save` over any `GroupStore`.
+ *
+ * What is not stored: `hides` (a view's default filter, read from the scheme), and the item itself
+ * (an item is whatever the caller's ids name; it needs no node).
+ *
+ * @module
+ */
+
+import {
+  CONTAINS,
+  edgeId,
+  nodeId,
+  type Edge,
+  type EdgeDelta,
+  type GroupSpace,
+  type Node,
+  type NodeId,
+  type Violation,
+} from './model.js';
+import type { GroupProfile } from './profile.js';
+import { applyDelta, edgesInto, edgesOf, isMembershipKind } from './space.js';
+import type { GroupStore } from './store.js';
+
+/** One label, as far as this module reads it. */
+export interface LabelDefLike {
+  readonly id: string;
+  readonly name?: string;
+}
+
+/** A family of labels: its own id, its specific labels, and the slot it shares. */
+export interface LabelFamilyLike extends LabelDefLike {
+  /** Families with the same slot exclude each other: an item holds a label of at most one. */
+  readonly slot?: string;
+  readonly labels?: readonly LabelDefLike[];
+}
+
+/** The part of a `LabelScheme` (`@zodal/ui/logic`) this module reads. */
+export interface LabelSchemeLike {
+  readonly families: readonly LabelFamilyLike[];
+  readonly marks?: readonly LabelDefLike[];
+}
+
+/** Where the scheme's own nodes live; the defaults rarely need changing. */
+export interface LabelLayout {
+  /** The root of the free labels and marks. Default `labels:free`. */
+  readonly freeRoot?: string;
+  /** The root of a slot's families: `slotPrefix + slot`. Default `slot:`. */
+  readonly slotPrefix?: string;
+  /** The separator between a family and its specific label. Default `/` (what `@zodal/ui/logic` uses). */
+  readonly separator?: string;
+}
+
+/**
+ * The payload key that marks a node as a label. An edit that replaces a label node's `payload`
+ * wholesale (to add a colour, say) drops it and the node stops being a label: merge into the
+ * payload instead. (Marking by structure instead is tracked in the follow-up issue.)
+ */
+export const LABEL_MARK = 'zodalLabel';
+
+const DEFAULT_FREE_ROOT = 'labels:free';
+const DEFAULT_SLOT_PREFIX = 'slot:';
+const DEFAULT_SEPARATOR = '/';
+/** Deepest nesting of groups this module builds: slot root > family > specific label (items do not count). */
+const MIN_DEPTH = 2;
+const DEFAULT_CONFLICT_RETRIES = 2;
+
+interface Layout {
+  free: NodeId;
+  slotPrefix: string;
+  slotId: (slot: string) => NodeId;
+  headOf: (label: string) => string;
+  /** The label without its family's head and separator. */
+  tailOf: (label: string) => string;
+}
+
+function layoutOf(layout: LabelLayout = {}): Layout {
+  const separator = layout.separator ?? DEFAULT_SEPARATOR;
+  const slotPrefix = layout.slotPrefix ?? DEFAULT_SLOT_PREFIX;
+  const headOf = (label: string) => {
+    const at = label.indexOf(separator);
+    return at < 0 ? label : label.slice(0, at);
+  };
+  return {
+    free: nodeId(layout.freeRoot ?? DEFAULT_FREE_ROOT),
+    slotPrefix,
+    slotId: (slot) => nodeId(slotPrefix + slot),
+    headOf,
+    tailOf: (label) => label.slice(headOf(label).length + separator.length),
+  };
+}
+
+/** Fixed ids make installing the scheme twice add nothing twice; the pair is encoded, so ids that contain `>` cannot collide. */
+const labelEdgeId = (parent: string, child: string) => edgeId(`label:${JSON.stringify([parent, child])}`);
+const itemEdgeId = (item: string, label: string) => edgeId(`label-item:${JSON.stringify([item, label])}`);
+
+const labelEdge = (parent: NodeId, child: NodeId): Edge => ({ id: labelEdgeId(parent, child), parent, child, kind: CONTAINS });
+
+const markedPayload = () => ({ [LABEL_MARK]: true });
+const isMarked = (node: Node | undefined): boolean =>
+  typeof node?.payload === 'object' && node.payload !== null && (node.payload as Record<string, unknown>)[LABEL_MARK] === true;
+
+/** A save the store refused, or an item id that cannot be labelled. */
+export class LabelSaveError extends Error {
+  override name = 'LabelSaveError';
+  constructor(
+    readonly item: string,
+    /** The store's violations, or a sentence when the refusal is this module's. */
+    readonly problems: readonly Violation[] | string,
+  ) {
+    super(
+      `Could not save the labels of ${JSON.stringify(item)}: ` +
+        (typeof problems === 'string' ? problems : problems.map((v) => v.message).join(' ')),
+    );
+  }
+  /** The store's violations (empty when the refusal is this module's own). */
+  get violations(): readonly Violation[] {
+    return typeof this.problems === 'string' ? [] : this.problems;
+  }
+}
+
+/** What a space and a scheme say about ids, built once per operation. */
+interface Index {
+  families: Map<string, LabelFamilyLike>;
+  /** Every label node: what the scheme names, and every marked node in the space. */
+  labels: Set<string>;
+  /** Ids no item may take: labels, slot roots, the free root. */
+  reserved: Set<string>;
+}
+
+function indexOf(space: GroupSpace, scheme: LabelSchemeLike, L: Layout): Index {
+  const families = new Map<string, LabelFamilyLike>();
+  const labels = new Set<string>();
+  const reserved = new Set<string>([L.free]);
+  for (const family of scheme.families) {
+    families.set(family.id, family);
+    labels.add(family.id);
+    for (const label of family.labels ?? []) labels.add(label.id);
+    if (family.slot !== undefined) reserved.add(L.slotId(family.slot));
+  }
+  for (const mark of scheme.marks ?? []) labels.add(mark.id);
+  for (const [id, node] of space.nodes) if (isMarked(node)) labels.add(id);
+  // A node the scheme names that somebody else made is theirs, not a label: reads agree with
+  // labelSchemeDelta, which refuses it.
+  for (const id of [...labels]) {
+    const node = space.nodes.get(nodeId(id));
+    if (node && !isMarked(node)) labels.delete(id);
+  }
+  // The roots are marked too, but they are not labels an item can hold.
+  for (const id of [...labels]) if (id === L.free || id.startsWith(L.slotPrefix)) labels.delete(id);
+  for (const id of labels) reserved.add(id);
+  return { families, labels, reserved };
+}
+
+/** The scheme cannot be installed in this space (a node it needs is somebody else's). */
+export class LabelSchemeError extends Error {
+  override name = 'LabelSchemeError';
+}
+
+/**
+ * The nodes and edges the scheme itself needs that `space` does not hold yet, and the slot edges it
+ * no longer wants (a family moved to another slot, or out of its slot). Idempotent.
+ *
+ * @throws LabelSchemeError when a node the scheme names already exists and is not a label (a
+ *   group of the caller's own, say): its members would read as labelled.
+ */
+export function labelSchemeDelta(space: GroupSpace, scheme: LabelSchemeLike, layout?: LabelLayout): EdgeDelta {
+  const L = layoutOf(layout);
+  const addedNodes: Node[] = [];
+  const added: Edge[] = [];
+  const removed: Edge['id'][] = [];
+  const needNode = (node: Node) => {
+    const existing = space.nodes.get(node.id);
+    if (existing && !isMarked(existing)) {
+      throw new LabelSchemeError(`${JSON.stringify(node.id)} is already a node that is not a label: rename it, or the label.`);
+    }
+    if (!existing && !addedNodes.some((n) => n.id === node.id)) addedNodes.push(node);
+  };
+  const needEdge = (parent: NodeId, child: NodeId) => {
+    if (!space.edges.has(labelEdgeId(parent, child))) added.push(labelEdge(parent, child));
+  };
+  const named = (def: LabelDefLike): Node => ({
+    id: nodeId(def.id),
+    ...(def.name !== undefined ? { label: def.name } : {}),
+    payload: markedPayload(),
+  });
+
+  for (const family of scheme.families) {
+    needNode(named(family));
+    const slot = family.slot !== undefined ? L.slotId(family.slot) : undefined;
+    if (slot !== undefined) {
+      needNode({ id: slot, label: family.slot, family: { maxPerItem: 1 }, payload: markedPayload() });
+      needEdge(slot, nodeId(family.id));
+    }
+    for (const edge of edgesInto(space, nodeId(family.id))) {
+      const stale = edge.id === labelEdgeId(edge.parent, family.id) && edge.parent !== slot && edge.parent.startsWith(L.slotPrefix);
+      if (stale) removed.push(edge.id);
+    }
+    for (const label of family.labels ?? []) {
+      needNode(named(label));
+      needEdge(nodeId(family.id), nodeId(label.id));
+    }
+  }
+  if ((scheme.marks ?? []).length) {
+    needNode({ id: L.free, label: 'Labels', payload: markedPayload() });
+    for (const mark of scheme.marks ?? []) {
+      needNode(named(mark));
+      needEdge(L.free, nodeId(mark.id));
+    }
+  }
+  return {
+    ...(addedNodes.length ? { addedNodes } : {}),
+    ...(added.length ? { added } : {}),
+    ...(removed.length ? { removed } : {}),
+  };
+}
+
+/** The label ids on `held`, most specific only: a family is dropped when one of its labels is held. */
+function mostSpecific(held: Iterable<string>, L: Layout, families: ReadonlyMap<string, unknown>): string[] {
+  const all = [...new Set(held)];
+  const withSpecific = new Set(all.filter((l) => L.headOf(l) !== l).map((l) => L.headOf(l)));
+  return all.filter((l) => !(families.has(l) && withSpecific.has(l)));
+}
+
+/**
+ * The labels an item holds, as the flat list a label controller stores: the item's direct
+ * memberships in label nodes, most specific only. Groups that are not labels are not in it.
+ */
+export function labelsOf(space: GroupSpace, scheme: LabelSchemeLike, item: string, layout?: LabelLayout): string[] {
+  const L = layoutOf(layout);
+  const index = indexOf(space, scheme, L);
+  if (index.reserved.has(item)) return []; // a label, a slot root or the free root is not an item
+  const held = edgesInto(space, nodeId(item))
+    .filter((e) => isMembershipKind(space.profile, e.kind) && index.labels.has(e.parent))
+    .map((e) => e.parent as string);
+  return mostSpecific(held, L, index.families);
+}
+
+/** Every item that holds a label, with its labels: what to seed a label controller with. */
+export function allLabels(space: GroupSpace, scheme: LabelSchemeLike, layout?: LabelLayout): Record<string, string[]> {
+  const L = layoutOf(layout);
+  const index = indexOf(space, scheme, L);
+  const held = new Map<string, string[]>();
+  for (const label of index.labels) {
+    for (const edge of edgesOf(space, nodeId(label))) {
+      if (!isMembershipKind(space.profile, edge.kind) || index.reserved.has(edge.child)) continue;
+      const list = held.get(edge.child);
+      if (list) list.push(label);
+      else held.set(edge.child, [label]);
+    }
+  }
+  const out: Record<string, string[]> = {};
+  for (const [item, labels] of held) out[item] = mostSpecific(labels, L, index.families);
+  return out;
+}
+
+/**
+ * The delta that makes `item` hold exactly `labels` (and, first, whatever of the scheme `space`
+ * lacks): the edges of labels it no longer holds are removed, the ones it gains are added. A label
+ * outside the scheme becomes a marked node on the way in: under its family when its head names one
+ * (`archive/q3`), else a free label. Empty when nothing changes.
+ *
+ * @throws LabelSaveError when `item` is a label, a slot root or the free root, or when a label
+ *   asked for is the id of a node that is not a label.
+ */
+export function labelItemDelta(
+  space: GroupSpace,
+  scheme: LabelSchemeLike,
+  item: string,
+  labels: readonly string[],
+  layout?: LabelLayout,
+  options: { /** Add what the scheme lacks in `space` to the delta. Default true. */ installScheme?: boolean } = {},
+): EdgeDelta {
+  const L = layoutOf(layout);
+  const index = indexOf(space, scheme, L);
+  if (index.reserved.has(item)) throw new LabelSaveError(item, 'that id is a label, a slot or the free-label root, not an item.');
+  const base = options.installScheme === false ? {} : labelSchemeDelta(space, scheme, layout);
+  const addedNodes: Node[] = [...(base.addedNodes ?? [])];
+  const added: Edge[] = [...(base.added ?? [])];
+  const removed: Edge['id'][] = [...(base.removed ?? [])];
+  const itemId = nodeId(item);
+  const want = new Set(labels);
+
+  const held = edgesInto(space, itemId).filter((e) => isMembershipKind(space.profile, e.kind) && index.labels.has(e.parent));
+  const heldIds = new Set(held.map((e) => e.parent as string));
+  for (const edge of held) if (!want.has(edge.parent)) removed.push(edge.id);
+
+  const created = (id: string) => addedNodes.some((n) => n.id === id);
+  for (const label of want) {
+    if (heldIds.has(label)) continue;
+    const node = nodeId(label);
+    if (label === L.free || label.startsWith(L.slotPrefix)) {
+      throw new LabelSaveError(item, `${JSON.stringify(label)} is reserved for the slot and free-label roots.`);
+    }
+    if (!index.labels.has(label) && !created(label)) {
+      if (space.nodes.has(node)) {
+        throw new LabelSaveError(item, `${JSON.stringify(label)} is the id of a node that is not a label.`);
+      }
+      const head = L.headOf(label);
+      if (head !== label && index.families.has(head)) {
+        addedNodes.push({ id: node, label: L.tailOf(label), payload: markedPayload() });
+        added.push(labelEdge(nodeId(head), node));
+      } else {
+        if (!space.nodes.has(L.free) && !created(L.free)) addedNodes.push({ id: L.free, label: 'Labels', payload: markedPayload() });
+        addedNodes.push({ id: node, payload: markedPayload() });
+        added.push(labelEdge(L.free, node));
+      }
+    }
+    added.push({ id: itemEdgeId(item, label), parent: node, child: itemId, kind: CONTAINS });
+  }
+  const unique = [...new Map(added.map((e) => [e.id, e])).values()].filter((e) => !space.edges.has(e.id));
+  return {
+    ...(addedNodes.length ? { addedNodes } : {}),
+    ...(unique.length ? { added: unique } : {}),
+    ...(removed.length ? { removed } : {}),
+  };
+}
+
+/** True when a delta changes nothing. */
+const isEmptyDelta = (d: EdgeDelta): boolean =>
+  !d.added?.length && !d.removed?.length && !d.addedNodes?.length && !d.upsertNodes?.length && !d.removedNodes?.length;
+
+/** The deltas one after the other as one: each was computed against the space the earlier ones leave. */
+function concatDeltas(deltas: readonly EdgeDelta[]): EdgeDelta {
+  const out: Record<string, unknown[]> = {};
+  for (const key of ['addedNodes', 'added', 'removed', 'upsertNodes', 'removedNodes'] as const) {
+    const all = deltas.flatMap((d) => (d[key] as readonly unknown[] | undefined) ?? []);
+    if (all.length) out[key] = all;
+  }
+  return out as EdgeDelta;
+}
+
+export interface LabelBindingOptions {
+  readonly scheme: LabelSchemeLike;
+  /** Where the memberships live. Any `GroupStore`: memory, fs, http, or one under `groups-collection`. */
+  readonly store: GroupStore;
+  readonly layout?: LabelLayout;
+  /**
+   * How many times a batch of saves re-reads the store and recomputes its delta after another
+   * writer got in first (a `conflict`). The delta is per item, so a concurrent change to another
+   * item is no reason to give up. Default 2.
+   */
+  readonly conflictRetries?: number;
+}
+
+/** The `labels` and `save` a label controller takes, over a store. */
+export interface LabelBinding {
+  /** Every item's labels now: the controller's `labels` option. */
+  labels(): Promise<Record<string, string[]>>;
+  /** One item's labels now. */
+  labelsOf(item: string): Promise<string[]>;
+  /**
+   * The controller's `save`: store `labels` as `item`'s memberships. Saves made in the same tick (a
+   * bulk change calls it once per item) are written as one delta; a rejection takes the change back.
+   */
+  save(item: string, labels: readonly string[]): Promise<void>;
+}
+
+/** Why a profile cannot hold the model, or undefined when it can. */
+function profileProblem(profile: GroupProfile): string | undefined {
+  if (profile.maxParentsPerItem === 1) return 'items may have only one parent, but an item holds several labels';
+  if (profile.maxGroupsPerItem !== null && profile.maxGroupsPerItem < 2) return 'an item may be in one group only, but it holds several labels';
+  if (profile.maxDepth === 0 || !profile.groupsMayContainGroups) return 'groups may not contain groups, but a family holds its labels';
+  if (!profile.groupsMayContainItems) return 'groups may not contain items, but an item is filed under its labels';
+  if (profile.maxDepth !== null && profile.maxDepth < MIN_DEPTH) {
+    return `maxDepth ${profile.maxDepth} is below the ${MIN_DEPTH} levels a slot, a family and a label need`;
+  }
+  if (!profile.edgeKinds[CONTAINS]) return `it has no '${CONTAINS}' edge kind`;
+  return undefined;
+}
+
+interface Waiting {
+  item: string;
+  labels: readonly string[];
+  resolve(): void;
+  reject(error: unknown): void;
+}
+
+/**
+ * Bind a label scheme to a store. `createLabelController({ scheme, labels: await binding.labels(),
+ * save: (id, labels) => binding.save(id, labels) })` then keeps the controller and the edges one
+ * model: the controller's undo, toasts and slots work as before. Saves made in the same tick (a bulk
+ * change) are written as one delta when the store accepts it.
+ */
+export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
+  const { scheme, store, layout } = options;
+  const retries = options.conflictRetries ?? DEFAULT_CONFLICT_RETRIES;
+  if (!Number.isInteger(retries) || retries < 0) {
+    throw new Error(`createLabelBinding: conflictRetries must be a whole number >= 0, got ${String(retries)}`);
+  }
+  const problem = profileProblem(store.profile);
+  if (problem) {
+    throw new Error(`createLabelBinding: the store's profile '${store.profile.name}' cannot hold labels: ${problem}. Use the 'labels' profile, or one with several parents per item and nested groups.`);
+  }
+
+  const read = async () => {
+    if (store.loadVersioned) return store.loadVersioned();
+    return { space: await store.load(), epoch: undefined as string | undefined };
+  };
+
+  /** The deltas of every wanted item, each computed on the space the earlier ones leave. */
+  const batchDelta = (space: GroupSpace, wanted: ReadonlyMap<string, readonly string[]>): EdgeDelta => {
+    // The scheme is installed once per write, ahead of the items, not once per item.
+    const install = labelSchemeDelta(space, scheme, layout);
+    const installed = applyDelta(space, install);
+    let current = installed.ok ? installed.value : space;
+    const deltas: EdgeDelta[] = isEmptyDelta(install) ? [] : [install];
+    for (const [item, labels] of wanted) {
+      const delta = labelItemDelta(current, scheme, item, labels, layout, { installScheme: false });
+      if (isEmptyDelta(delta)) continue;
+      const next = applyDelta(current, delta);
+      // A refusal is the model's (a slot, say): the store will say it again, so the error is its.
+      if (next.ok) current = next.value;
+      deltas.push(delta);
+    }
+    return concatDeltas(deltas);
+  };
+
+  /** Write `wanted` as one delta, re-reading on a conflict. Resolves to the violations when the store refuses. */
+  const write = async (wanted: ReadonlyMap<string, readonly string[]>): Promise<readonly Violation[] | undefined> => {
+    for (let attempt = 0; ; attempt++) {
+      const { space, epoch } = await read();
+      const delta = batchDelta(space, wanted);
+      if (isEmptyDelta(delta)) return undefined;
+      const result = await store.apply(delta, {
+        expectedRevision: space.revision,
+        ...(epoch !== undefined ? { expectedEpoch: epoch } : {}),
+      });
+      if (result.ok) return undefined;
+      if (!result.violations.some((v) => v.code === 'conflict') || attempt >= retries) return result.violations;
+    }
+  };
+
+  /** A batch as one write; if that fails for any reason, item by item, so each save gets its own answer. */
+  const flush = async (batch: readonly Waiting[]) => {
+    const wanted = new Map(batch.map((w) => [w.item, w.labels] as const)); // the last save of an item wins
+    let failed = false;
+    try {
+      failed = (await write(wanted)) !== undefined;
+    } catch {
+      failed = true; // a bad item id in the batch, or the store threw: settle each save on its own
+    }
+    if (!failed) {
+      for (const w of batch) w.resolve();
+      return;
+    }
+    for (const w of batch) {
+      try {
+        const one = await write(new Map([[w.item, w.labels]]));
+        if (one) w.reject(new LabelSaveError(w.item, one));
+        else w.resolve();
+      } catch (error) {
+        w.reject(error);
+      }
+    }
+  };
+
+  let waiting: Waiting[] = [];
+  let tail: Promise<void> = Promise.resolve();
+  return {
+    async labels() {
+      return allLabels(await store.load(), scheme, layout);
+    },
+    async labelsOf(item) {
+      return labelsOf(await store.load(), scheme, item, layout);
+    },
+    save(item, labels) {
+      return new Promise<void>((resolve, reject) => {
+        waiting.push({ item, labels, resolve, reject });
+        if (waiting.length > 1) return; // this tick's flush is already queued
+        queueMicrotask(() => {
+          const batch = waiting;
+          waiting = [];
+          tail = tail.then(() => flush(batch));
+        });
+      });
+    },
+  };
+}

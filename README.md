@@ -138,6 +138,27 @@ const space = await store.load();    // hand it to any projection
 
 Deleting a group is undoable too: the delta carries the deleted node as a tombstone, so `invert` brings back its label, payload and edges. Writing an adapter? Run the shared contract kit, `groupStoreContract` from `@zodal/groups-core/testing`.
 
+### Label families stored as membership edges
+
+`@zodal/ui/logic` has a small label model for triage lists (archive, save, star: a label is a path such as `archive/done`, an item holds a flat list of its most specific labels, families may exclude each other through a `slot`). `@zodal/groups-core/labels` keeps that model and this one a single model: the labels are membership edges, and the flat list is how they read.
+
+```ts
+import { createLabelController } from '@zodal/ui/logic';
+import { createMemoryGroupStore } from '@zodal/groups-core';
+import { createLabelBinding } from '@zodal/groups-core/labels';
+
+const store = createMemoryGroupStore({ profile: 'labels' });
+const binding = createLabelBinding({ scheme, store });          // any GroupStore: memory, fs, http
+const controller = createLabelController({
+  scheme,
+  labels: await binding.labels(),                                 // edges -> flat lists
+  save: (id, labels) => binding.save(id, labels),                 // saves of one tick, one write
+});
+controller.apply(['m1', 'm2'], 'archive/done');                   // bulk, one undo
+```
+
+A family is a node and its specific labels its children; a `slot` becomes a root with an exclusive family rule over the families that share it, so the model itself refuses an item in two of them; free labels and marks live under one root. The pure parts (`labelSchemeDelta`, `labelItemDelta`, `labelsOf`, `allLabels`) take any `GroupSpace`. The scheme is read structurally, so this package does not depend on `@zodal/ui`. Saves made in the same tick (a bulk change calls `save` once per item) are written as one delta, and a save that loses a race re-reads and recomputes it (`conflictRetries`, default 2); if the store refuses a batch, each item is retried alone, so each save gets its own answer. Label nodes carry a marker in their payload, so an item is never taken for a label by the look of its id, and an item whose id is a label's (or a slot root, or the free root) is refused; a family dropped from the scheme leaves its marked labels readable. A store profile that cannot hold the model (one parent per item, or no nesting) is refused when the binding is made. `hides` is a view's default filter and is not stored. Bulk labelling builds on the label controller's own multi-item change (one message, one undo) over the host's selection, not on `tagging`'s staged plan: that plan is for a tag menu over groups, where a person edits a pending state before it is written.
+
 ## Items and their groups, together
 
 `@zodal/groups-collection` is one CRUD object over a zodal item collection (any `DataProvider`) and one or more group spaces over those items — the edges on the records (`{ embedded: 'tags' }`) or in a `GroupStore`. Rules are checked before anything is written, a record and its edges succeed together, a bulk operation keeps what succeeded and reports the rest, and every operation returns its inverse for your app's undo history.

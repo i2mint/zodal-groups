@@ -1,0 +1,323 @@
+/**
+ * Label families (`@zodal/ui/logic`) stored as membership edges: the round trip, the slot rule, the
+ * controller's undo over a store, and a second writer.
+ */
+
+import { describe, expect, it, vi } from 'vitest';
+import { createLabelController, defineLabelScheme, TRIAGE_LABEL_SCHEME, type LabelScheme } from '@zodal/ui/logic';
+import {
+  allLabels,
+  createLabelBinding,
+  labelItemDelta,
+  labelsOf,
+  labelSchemeDelta,
+  LabelSaveError,
+  LabelSchemeError,
+} from '../src/labels.js';
+import { applyDelta, createGroupSpace, createMemoryGroupStore, isGroup, nodeId, type GroupSpace } from '../src/index.js';
+
+const scheme: LabelScheme = defineLabelScheme({
+  families: [
+    { id: 'archive', name: 'Archive', slot: 'triage', labels: [{ id: 'archive/done', name: 'Done' }, { id: 'archive/later', name: 'Later' }] },
+    { id: 'save', name: 'Save', slot: 'triage', labels: [{ id: 'save/read', name: 'Read' }] },
+    { id: 'star', name: 'Star' },
+  ],
+  marks: [{ id: 'copied', name: 'Copied' }],
+});
+
+const space0 = (): GroupSpace => createGroupSpace({ profile: 'labels' });
+const apply = (space: GroupSpace, delta: ReturnType<typeof labelItemDelta>): GroupSpace => {
+  const r = applyDelta(space, delta);
+  if (!r.ok) throw new Error(r.violations.map((v) => v.message).join('; '));
+  return r.value;
+};
+
+describe('the scheme as nodes and edges', () => {
+  it('a family is a node, its labels its children, and the slot a root with an exclusive family rule', () => {
+    const s = apply(space0(), labelSchemeDelta(space0(), scheme));
+    expect(s.nodes.get(nodeId('slot:triage'))?.family).toEqual({ maxPerItem: 1 });
+    expect(isGroup(s, nodeId('archive'))).toBe(true);
+    expect([...s.edges.values()].map((e) => `${e.parent}>${e.child}`).sort()).toEqual([
+      'archive>archive/done', 'archive>archive/later', 'labels:free>copied', 'save>save/read', 'slot:triage>archive', 'slot:triage>save',
+    ]);
+  });
+
+  it('installing it again changes nothing', () => {
+    const s = apply(space0(), labelSchemeDelta(space0(), scheme));
+    expect(labelSchemeDelta(s, scheme)).toEqual({});
+  });
+});
+
+describe('an item\'s labels, read and written', () => {
+  it('round trips a flat list: specific labels, a family alone, a mark, a free label', () => {
+    const lists = [['archive/done', 'star', 'copied'], ['save'], ['star', 'urgent'], []];
+    for (const labels of lists) {
+      const s = apply(space0(), labelItemDelta(space0(), scheme, 'msg-1', labels));
+      expect(labelsOf(s, scheme, 'msg-1').sort()).toEqual([...labels].sort());
+    }
+  });
+
+  it('a typed label under a family becomes a child of it, a typed free label a child of the free root', () => {
+    const s = apply(space0(), labelItemDelta(space0(), scheme, 'm', ['archive/q3', 'urgent']));
+    expect(s.nodes.get(nodeId('archive/q3'))?.payload).toEqual({ zodalLabel: true });
+    expect(s.edges.has(`label:${JSON.stringify(['archive', 'archive/q3'])}` as never)).toBe(true);
+    expect(s.edges.has(`label:${JSON.stringify(['labels:free', 'urgent'])}` as never)).toBe(true);
+    expect(labelsOf(s, scheme, 'm').sort()).toEqual(['archive/q3', 'urgent']);
+  });
+
+  it('groups that are not labels do not show up in an item\'s labels', () => {
+    let s = apply(space0(), labelItemDelta(space0(), scheme, 'm', ['star']));
+    s = apply(s, { addedNodes: [{ id: nodeId('project-x') }], added: [{ id: 'e1' as never, parent: nodeId('project-x'), child: nodeId('m'), kind: 'contains' }] });
+    expect(labelsOf(s, scheme, 'm')).toEqual(['star']);
+  });
+
+  it('changing a label removes the edge it leaves and keeps the others: the delta is the difference', () => {
+    let s = apply(space0(), labelItemDelta(space0(), scheme, 'm', ['archive/done', 'star']));
+    const delta = labelItemDelta(s, scheme, 'm', ['archive/later', 'star']);
+    expect(delta.removed).toHaveLength(1);
+    expect(delta.added).toHaveLength(1);
+    s = apply(s, delta);
+    expect(labelsOf(s, scheme, 'm').sort()).toEqual(['archive/later', 'star']);
+    expect(labelItemDelta(s, scheme, 'm', ['archive/later', 'star'])).toEqual({});
+  });
+
+  it('the slot is enforced by the model: two families of one slot cannot both hold the item', () => {
+    const s = apply(space0(), labelItemDelta(space0(), scheme, 'm', ['archive/done']));
+    const both = labelItemDelta(s, scheme, 'm', ['archive/done', 'save/read']);
+    const r = applyDelta(s, both);
+    expect(r.ok).toBe(false);
+    expect(!r.ok && r.violations[0]?.code).toBe('maxPerFamily');
+  });
+
+  it('allLabels lists every labelled item and no label node', () => {
+    let s = apply(space0(), labelItemDelta(space0(), scheme, 'a', ['star']));
+    s = apply(s, labelItemDelta(s, scheme, 'b', ['archive/done', 'copied']));
+    expect(allLabels(s, scheme)).toEqual({ a: ['star'], b: expect.arrayContaining(['archive/done', 'copied']) });
+    expect(Object.keys(allLabels(s, scheme)).sort()).toEqual(['a', 'b']);
+  });
+});
+
+describe('a label controller over a store', () => {
+  const make = async (store = createMemoryGroupStore({ profile: 'labels' })) => {
+    const binding = createLabelBinding({ scheme, store });
+    const controller = createLabelController({ scheme, labels: await binding.labels(), save: (id, labels) => binding.save(id, labels) });
+    return { store, binding, controller };
+  };
+
+  it('what the controller applies is in the store, and undo takes it back out', async () => {
+    const { binding, controller } = await make();
+    controller.apply('m1', 'archive/done');
+    await vi.waitFor(async () => expect(await binding.labelsOf('m1')).toEqual(['archive/done']));
+    // The slot: saving another family replaces the first, as the controller's own logic does.
+    const swap = controller.apply('m1', 'save/read')!;
+    await vi.waitFor(async () => expect(await binding.labelsOf('m1')).toEqual(['save/read']));
+    expect(swap.undo()).toBe(true);
+    await vi.waitFor(async () => expect(await binding.labelsOf('m1')).toEqual(['archive/done']));
+  });
+
+  it('a bulk change over many items is one write, and none of its saves fails', async () => {
+    const { store, binding } = await make();
+    const saves: Promise<unknown>[] = [];
+    const base = createLabelBinding({ scheme, store });
+    const spy = { ...base, save: (id: string, labels: readonly string[]) => { const p = base.save(id, labels); saves.push(p); return p; } };
+    const c = createLabelController({ scheme, save: (id, labels) => spy.save(id, labels) });
+    const before = (await store.loadVersioned!()).space.revision;
+    const ids = Array.from({ length: 25 }, (_, i) => `item-${i}`);
+    c.apply(ids, 'star');
+    await Promise.all(saves);
+    expect(Object.keys(await binding.labels())).toHaveLength(25);
+    expect((await store.loadVersioned!()).space.revision).toBe(before + 1);
+  });
+
+  it('a batch the store refuses is retried item by item: the bad one rejects, the rest land', async () => {
+    const { binding } = await make();
+    const results = await Promise.allSettled([
+      binding.save('ok-1', ['archive/done']),
+      binding.save('bad', ['archive/done', 'save/read']), // two families of one slot: the store refuses
+      binding.save('ok-2', ['star']),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
+    const bad = (results[1] as PromiseRejectedResult).reason;
+    expect(bad.violations[0]?.code).toBe('maxPerFamily');
+    expect(Object.keys(await binding.labels()).sort()).toEqual(['ok-1', 'ok-2']);
+  });
+
+  it('a bulk change where one item is refused rejects that save and keeps the others', async () => {
+    const { binding } = await make();
+    const results = await Promise.allSettled([
+      binding.save('ok-1', ['star']),
+      binding.save('star', ['archive/done']), // an id that is a label
+      binding.save('ok-2', ['star']),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
+    expect(Object.keys(await binding.labels()).sort()).toEqual(['ok-1', 'ok-2']);
+  });
+
+  it('a controller started from the store sees what an earlier one saved', async () => {
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    const first = await make(store);
+    first.controller.apply('m1', 'star');
+    await vi.waitFor(async () => expect(await first.binding.labelsOf('m1')).toEqual(['star']));
+    const second = await make(store);
+    expect(second.controller.labelsOf('m1')).toEqual(['star']);
+  });
+
+  it('works with the scheme shipped in @zodal/ui/logic', async () => {
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    const binding = createLabelBinding({ scheme: TRIAGE_LABEL_SCHEME, store });
+    const controller = createLabelController({ labels: await binding.labels(), save: (id, labels) => binding.save(id, labels) });
+    const first = TRIAGE_LABEL_SCHEME.families[0]!.id;
+    controller.apply('m1', first);
+    await vi.waitFor(async () => expect(await binding.labelsOf('m1')).toEqual([first]));
+  });
+});
+
+describe('ids that look alike', () => {
+  it('an item filed under a family is no label, whatever its id looks like', () => {
+    let s = apply(space0(), labelItemDelta(space0(), scheme, 'archive/123', ['star']));
+    s = apply(s, { added: [{ id: 'e-x' as never, parent: nodeId('archive'), child: nodeId('archive/123'), kind: 'contains' }] });
+    // Filed directly under `archive`, it holds the family label; it is read as an item, not as a typed label.
+    expect(labelsOf(s, scheme, 'archive/123').sort()).toEqual(['archive', 'star']);
+    expect(allLabels(s, scheme)['archive/123']?.sort()).toEqual(['archive', 'star']);
+  });
+
+  it('an item id that is a label, a slot root or the free root is refused', () => {
+    const s = apply(space0(), labelSchemeDelta(space0(), scheme));
+    for (const id of ['star', 'archive/done', 'slot:triage', 'labels:free', 'copied']) {
+      expect(() => labelItemDelta(s, scheme, id, ['star'])).toThrow(LabelSaveError);
+    }
+  });
+
+  it('a label that is the id of a node that is not a label is refused', () => {
+    let s = apply(space0(), { addedNodes: [{ id: nodeId('project-x') }] });
+    s = apply(s, labelSchemeDelta(s, scheme));
+    expect(() => labelItemDelta(s, scheme, 'm', ['project-x'])).toThrow(/not a label/);
+  });
+
+  it('ids that contain the edge separator cannot collide', () => {
+    let s = apply(space0(), labelItemDelta(space0(), scheme, 'a', ['b>c']));
+    s = apply(s, labelItemDelta(s, scheme, 'a>b', ['c']));
+    expect(labelsOf(s, scheme, 'a')).toEqual(['b>c']);
+    expect(labelsOf(s, scheme, 'a>b')).toEqual(['c']);
+  });
+
+  it('a family dropped from the scheme keeps its labels readable', () => {
+    const s = apply(space0(), labelItemDelta(space0(), scheme, 'm', ['archive/done', 'archive/q3']));
+    const smaller: LabelScheme = defineLabelScheme({ families: [{ id: 'star', name: 'Star' }] });
+    expect(labelsOf(s, smaller, 'm').sort()).toEqual(['archive/done', 'archive/q3']);
+  });
+});
+
+describe('changing the scheme', () => {
+  const v2: LabelScheme = defineLabelScheme({
+    families: [
+      { id: 'archive', name: 'Archive', slot: 'other', labels: [{ id: 'archive/done', name: 'Done' }] },
+      { id: 'save', name: 'Save', slot: 'triage', labels: [{ id: 'save/read', name: 'Read' }] },
+      { id: 'star', name: 'Star' },
+    ],
+  });
+
+  it('a family moved to another slot loses its old slot edge, and saves keep working', async () => {
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    await createLabelBinding({ scheme, store }).save('a', ['archive/done']);
+    const binding = createLabelBinding({ scheme: v2, store });
+    await binding.save('b', ['star']);
+    const space = await store.load();
+    expect(space.edges.has(`label:${JSON.stringify(['slot:triage', 'archive'])}` as never)).toBe(false);
+    expect(space.edges.has(`label:${JSON.stringify(['slot:other', 'archive'])}` as never)).toBe(true);
+    expect(await binding.labelsOf('a')).toEqual(['archive/done']);
+  });
+
+  it('the scheme is installed once per write, not once per item', async () => {
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    const binding = createLabelBinding({ scheme, store });
+    const before = (await store.load()).revision;
+    await Promise.all(['a', 'b', 'c', 'd'].map((id) => binding.save(id, ['star'])));
+    expect((await store.load()).revision).toBe(before + 1);
+  });
+
+  it('a node the scheme names that is already somebody\'s group is refused, not adopted', () => {
+    const s = apply(space0(), { addedNodes: [{ id: nodeId('star') }] });
+    expect(() => labelSchemeDelta(s, scheme)).toThrow(LabelSchemeError);
+    expect(() => labelItemDelta(s, scheme, 'm', ['star'])).toThrow(LabelSchemeError);
+  });
+
+  it('a slot root or the free root is not a label an item can hold', async () => {
+    const binding = createLabelBinding({ scheme, store: createMemoryGroupStore({ profile: 'labels' }) });
+    await binding.save('m', ['star']);
+    await expect(binding.save('m', ['slot:triage'])).rejects.toBeInstanceOf(LabelSaveError);
+    await expect(binding.save('m', ['labels:free'])).rejects.toBeInstanceOf(LabelSaveError);
+  });
+});
+
+describe('reads and writes agree on ids', () => {
+  it('an unmarked node the scheme names is not a label on read either', () => {
+    const s = apply(space0(), { addedNodes: [{ id: nodeId('star') }, { id: nodeId('m') }], added: [{ id: 'e1' as never, parent: nodeId('star'), child: nodeId('m'), kind: 'contains' }] });
+    expect(labelsOf(s, scheme, 'm')).toEqual([]);
+  });
+
+  it('labelsOf of a label, a slot root or the free root is empty', async () => {
+    const binding = createLabelBinding({ scheme, store: createMemoryGroupStore({ profile: 'labels' }) });
+    await binding.save('m', ['star', 'archive/done']);
+    expect(await binding.labelsOf('archive/done')).toEqual([]);
+    expect(await binding.labelsOf('slot:triage')).toEqual([]);
+  });
+
+  it('a typed label may not take a slot-root or free-root id', async () => {
+    const binding = createLabelBinding({ scheme, store: createMemoryGroupStore({ profile: 'labels' }) });
+    await expect(binding.save('m', ['slot:foo'])).rejects.toBeInstanceOf(LabelSaveError);
+    await expect(binding.save('m', ['labels:free'])).rejects.toBeInstanceOf(LabelSaveError);
+  });
+});
+
+describe('the store\'s profile', () => {
+  it('a profile that cannot hold the model is refused when the binding is made', () => {
+    for (const profile of ['filesystem', 'flatTags'] as const) {
+      expect(() => createLabelBinding({ scheme, store: createMemoryGroupStore({ profile }) })).toThrow(/cannot hold labels/);
+    }
+    expect(() => createLabelBinding({ scheme, store: createMemoryGroupStore({ profile: 'polyhierarchy' }) })).not.toThrow();
+    // maxDepth counts nested groups: slot > family > label is two levels.
+    const shallow = createMemoryGroupStore({ profile: 'polyhierarchy', overrides: { maxDepth: 2 } });
+    expect(() => createLabelBinding({ scheme, store: shallow })).not.toThrow();
+    const tooShallow = createMemoryGroupStore({ profile: 'polyhierarchy', overrides: { maxDepth: 1 } });
+    expect(() => createLabelBinding({ scheme, store: tooShallow })).toThrow(/maxDepth 1/);
+  });
+});
+
+describe('a second writer', () => {
+  it('a save that loses the race re-reads and goes through; one that keeps losing is refused', async () => {
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    let sabotage = 1;
+    const raced = {
+      ...store,
+      async apply(delta: Parameters<typeof store.apply>[0], options?: Parameters<typeof store.apply>[1]) {
+        if (sabotage-- > 0) await store.apply(labelItemDelta(await store.load(), scheme, 'other', ['star']));
+        return store.apply(delta, options);
+      },
+    } as typeof store;
+    const binding = createLabelBinding({ scheme, store: raced });
+    await binding.save('m', ['archive/done']);
+    expect(await binding.labelsOf('m')).toEqual(['archive/done']);
+    expect(await binding.labelsOf('other')).toEqual(['star']);
+
+    sabotage = Infinity;
+    const stubborn = createLabelBinding({ scheme, store: raced, conflictRetries: 1 });
+    const lost = await stubborn.save('n', ['star']).catch((e) => e);
+    expect(lost).toBeInstanceOf(LabelSaveError);
+    expect(lost.violations.map((v: { code: string }) => v.code)).toContain('conflict');
+  });
+
+  it('a refused write rejects the save, so the controller takes its change back', async () => {
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    const binding = createLabelBinding({ scheme, store });
+    await binding.save('m', ['archive/done']);
+    const refused = await binding.save('m', ['archive/done', 'save/read']).catch((e) => e);
+    expect(refused).toBeInstanceOf(LabelSaveError);
+    expect(refused.violations[0]?.code).toBe('maxPerFamily');
+    expect(await binding.labelsOf('m')).toEqual(['archive/done']);
+  });
+
+  it('refuses a conflictRetries that is not a whole number >= 0', () => {
+    expect(() => createLabelBinding({ scheme, store: createMemoryGroupStore(), conflictRetries: -1 })).toThrow(/conflictRetries/);
+  });
+});
