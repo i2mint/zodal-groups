@@ -58,8 +58,9 @@ describe('an item\'s labels, read and written', () => {
 
   it('a typed label under a family becomes a child of it, a typed free label a child of the free root', () => {
     const s = apply(space0(), labelItemDelta(space0(), scheme, 'm', ['archive/q3', 'urgent']));
-    expect(s.edges.has('label:archive>archive/q3' as never)).toBe(true);
-    expect(s.edges.has('label:labels:free>urgent' as never)).toBe(true);
+    expect(s.nodes.get(nodeId('archive/q3'))?.payload).toEqual({ zodalLabel: true });
+    expect(s.edges.has(`label:${JSON.stringify(['archive', 'archive/q3'])}` as never)).toBe(true);
+    expect(s.edges.has(`label:${JSON.stringify(['labels:free', 'urgent'])}` as never)).toBe(true);
     expect(labelsOf(s, scheme, 'm').sort()).toEqual(['archive/q3', 'urgent']);
   });
 
@@ -113,10 +114,30 @@ describe('a label controller over a store', () => {
     await vi.waitFor(async () => expect(await binding.labelsOf('m1')).toEqual(['archive/done']));
   });
 
-  it('several items in one change are saved item by item', async () => {
-    const { binding, controller } = await make();
-    controller.apply(['a', 'b', 'c'], 'star');
-    await vi.waitFor(async () => expect(Object.keys(await binding.labels()).sort()).toEqual(['a', 'b', 'c']));
+  it('a bulk change over many items is one write, and none of its saves fails', async () => {
+    const { store, binding, controller } = await make();
+    const saves: Promise<unknown>[] = [];
+    const base = createLabelBinding({ scheme, store });
+    const spy = { ...base, save: (id: string, labels: readonly string[]) => { const p = base.save(id, labels); saves.push(p); return p; } };
+    const c = createLabelController({ scheme, save: (id, labels) => spy.save(id, labels) });
+    const before = (await store.loadVersioned!()).space.revision;
+    const ids = Array.from({ length: 25 }, (_, i) => `item-${i}`);
+    c.apply(ids, 'star');
+    await Promise.all(saves);
+    expect(Object.keys(await binding.labels())).toHaveLength(25);
+    expect((await store.loadVersioned!()).space.revision).toBe(before + 1);
+    expect(controller).toBeDefined();
+  });
+
+  it('a bulk change where one item is refused rejects that save and keeps the others', async () => {
+    const { binding } = await make();
+    const results = await Promise.allSettled([
+      binding.save('ok-1', ['star']),
+      binding.save('star', ['archive/done']), // an id that is a label
+      binding.save('ok-2', ['star']),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
+    expect(Object.keys(await binding.labels()).sort()).toEqual(['ok-1', 'ok-2']);
   });
 
   it('a controller started from the store sees what an earlier one saved', async () => {
@@ -135,6 +156,51 @@ describe('a label controller over a store', () => {
     const first = TRIAGE_LABEL_SCHEME.families[0]!.id;
     controller.apply('m1', first);
     await vi.waitFor(async () => expect(await binding.labelsOf('m1')).toEqual([first]));
+  });
+});
+
+describe('ids that look alike', () => {
+  it('an item filed under a family is no label, whatever its id looks like', () => {
+    let s = apply(space0(), labelItemDelta(space0(), scheme, 'archive/123', ['star']));
+    s = apply(s, { added: [{ id: 'e-x' as never, parent: nodeId('archive'), child: nodeId('archive/123'), kind: 'contains' }] });
+    // Filed directly under `archive`, it holds the family label; it is read as an item, not as a typed label.
+    expect(labelsOf(s, scheme, 'archive/123').sort()).toEqual(['archive', 'star']);
+    expect(allLabels(s, scheme)['archive/123']?.sort()).toEqual(['archive', 'star']);
+  });
+
+  it('an item id that is a label, a slot root or the free root is refused', () => {
+    const s = apply(space0(), labelSchemeDelta(space0(), scheme));
+    for (const id of ['star', 'archive/done', 'slot:triage', 'labels:free', 'copied']) {
+      expect(() => labelItemDelta(s, scheme, id, ['star'])).toThrow(LabelSaveError);
+    }
+  });
+
+  it('a label that is the id of a node that is not a label is refused', () => {
+    let s = apply(space0(), { addedNodes: [{ id: nodeId('project-x') }] });
+    s = apply(s, labelSchemeDelta(s, scheme));
+    expect(() => labelItemDelta(s, scheme, 'm', ['project-x'])).toThrow(/not a label/);
+  });
+
+  it('ids that contain the edge separator cannot collide', () => {
+    let s = apply(space0(), labelItemDelta(space0(), scheme, 'a', ['b>c']));
+    s = apply(s, labelItemDelta(s, scheme, 'a>b', ['c']));
+    expect(labelsOf(s, scheme, 'a')).toEqual(['b>c']);
+    expect(labelsOf(s, scheme, 'a>b')).toEqual(['c']);
+  });
+
+  it('a family dropped from the scheme keeps its labels readable', () => {
+    const s = apply(space0(), labelItemDelta(space0(), scheme, 'm', ['archive/done', 'archive/q3']));
+    const smaller: LabelScheme = defineLabelScheme({ families: [{ id: 'star', name: 'Star' }] });
+    expect(labelsOf(s, smaller, 'm').sort()).toEqual(['archive/done', 'archive/q3']);
+  });
+});
+
+describe('the store\'s profile', () => {
+  it('a profile that cannot hold the model is refused when the binding is made', () => {
+    for (const profile of ['filesystem', 'flatTags'] as const) {
+      expect(() => createLabelBinding({ scheme, store: createMemoryGroupStore({ profile }) })).toThrow(/cannot hold labels/);
+    }
+    expect(() => createLabelBinding({ scheme, store: createMemoryGroupStore({ profile: 'polyhierarchy' }) })).not.toThrow();
   });
 });
 
@@ -163,7 +229,9 @@ describe('a second writer', () => {
     const store = createMemoryGroupStore({ profile: 'labels' });
     const binding = createLabelBinding({ scheme, store });
     await binding.save('m', ['archive/done']);
-    await expect(binding.save('m', ['archive/done', 'save/read'])).rejects.toThrow(/family|exclusive|maxPerFamily|falls under/i);
+    const refused = await binding.save('m', ['archive/done', 'save/read']).catch((e) => e);
+    expect(refused).toBeInstanceOf(LabelSaveError);
+    expect(refused.violations[0]?.code).toBe('maxPerFamily');
     expect(await binding.labelsOf('m')).toEqual(['archive/done']);
   });
 
