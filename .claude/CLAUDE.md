@@ -36,7 +36,7 @@ packages/
   groups-store-supabase/  …                   — Postgres, recursive CTE via RPC           [TODO]
 ```
 
-**Dependency rule**: `groups-core ← groups-ui ← groups-ui-*`; `groups-core ← groups-store-*`; `groups-core ← groups-collection` (groups-core as a peer; + `@zodal/store`/`@zodal/core` types, never `@zodal/ui`, never a store adapter at runtime). Renderers never import from a store, and stores never import from the UI. Every store adapter runs `groupStoreContract` from `@zodal/groups-core/testing`.
+**Dependency rule**: `groups-core ← groups-ui ← groups-ui-*`; `groups-core ← groups-store-*`; `groups-core ← groups-collection` (groups-core as a peer; + `@zodal/store`/`@zodal/core` types, never `@zodal/ui`, never a store adapter at runtime). Renderers never import from a store, and stores never import from the UI. Every store adapter runs `groupStoreContract` from `@zodal/groups-core/testing`. `@zodal/groups-core/labels` stores an `@zodal/ui/logic` label scheme as membership edges, reading the scheme structurally (no runtime import of `@zodal/ui`; it is a dev dependency for the tests only).
 
 ## Key Architectural Rules
 

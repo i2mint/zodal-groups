@@ -59,6 +59,9 @@ importers:
 
   packages/groups-core:
     devDependencies:
+      '@zodal/ui':
+        specifier: ^0.2.7
+        version: 0.2.7(zod@4.6.7)
       tsup:
         specifier: ^8.0.0
         version: 8.5.1(postcss@8.5.33)(typescript@5.9.3)
@@ -720,9 +723,19 @@ packages:
     peerDependencies:
       zod: ^4.0.0
 
+  '@zodal/core@0.2.7':
+    resolution: {integrity: sha512-WaEmbMfFaWBB7bOoM5xGn+MtQIfmfA42anBcxf+rxWZ8Dn2KZxF+BspKXNzdjkvDSdmWctW6UXVTLQkhc6e9wA==}
+    peerDependencies:
+      zod: ^4.0.0
+
   '@zodal/store@0.2.6':
     resolution: {integrity: sha512-N8LlUm73jybkFVbjm3XathBB32E1p5G/yliPEA7gDNxEaNO+JDsOYy0/62jyklmxGIJwtWzAXK/1vUzts2m1Wg==}
     engines: {node: '>=18'}
+    peerDependencies:
+      zod: ^4.0.0
+
+  '@zodal/ui@0.2.7':
+    resolution: {integrity: sha512-NtfG92jQp7DQjSbsQ+hLuLVp7uxQFJdO6K5t1R5XHzuwX6XAaW4F0esHwOd+fP3Qt4rTEWV2mDtkr1tXDKjl3A==}
     peerDependencies:
       zod: ^4.0.0
 
@@ -1523,9 +1536,18 @@ snapshots:
     dependencies:
       zod: 4.6.7
 
+  '@zodal/core@0.2.7(zod@4.6.7)':
+    dependencies:
+      zod: 4.6.7
+
   '@zodal/store@0.2.6(zod@4.6.7)':
     dependencies:
       '@zodal/core': 0.2.6(zod@4.6.7)
+      zod: 4.6.7
+
+  '@zodal/ui@0.2.7(zod@4.6.7)':
+    dependencies:
+      '@zodal/core': 0.2.7(zod@4.6.7)
       zod: 4.6.7
 
   acorn@8.19.0: {}

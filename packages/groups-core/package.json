@@ -15,6 +15,10 @@
     "./testing": {
       "import": { "types": "./dist/testing.d.ts", "default": "./dist/testing.js" },
       "require": { "types": "./dist/testing.d.cts", "default": "./dist/testing.cjs" }
+    },
+    "./labels": {
+      "import": { "types": "./dist/labels.d.ts", "default": "./dist/labels.js" },
+      "require": { "types": "./dist/labels.d.cts", "default": "./dist/labels.cjs" }
     }
   },
   "publishConfig": { "access": "public" },
@@ -28,6 +32,7 @@
   "peerDependencies": { "zod": ">=4.1.13" },
   "peerDependenciesMeta": { "zod": { "optional": true } },
   "devDependencies": {
+    "@zodal/ui": "^0.2.7",
     "tsup": "^8.0.0",
     "typescript": "^5.7.0",
     "vitest": "^5.1.2",
