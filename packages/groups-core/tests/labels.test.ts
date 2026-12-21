@@ -250,6 +250,26 @@ describe('changing the scheme', () => {
   });
 });
 
+describe('reads and writes agree on ids', () => {
+  it('an unmarked node the scheme names is not a label on read either', () => {
+    const s = apply(space0(), { addedNodes: [{ id: nodeId('star') }, { id: nodeId('m') }], added: [{ id: 'e1' as never, parent: nodeId('star'), child: nodeId('m'), kind: 'contains' }] });
+    expect(labelsOf(s, scheme, 'm')).toEqual([]);
+  });
+
+  it('labelsOf of a label, a slot root or the free root is empty', async () => {
+    const binding = createLabelBinding({ scheme, store: createMemoryGroupStore({ profile: 'labels' }) });
+    await binding.save('m', ['star', 'archive/done']);
+    expect(await binding.labelsOf('archive/done')).toEqual([]);
+    expect(await binding.labelsOf('slot:triage')).toEqual([]);
+  });
+
+  it('a typed label may not take a slot-root or free-root id', async () => {
+    const binding = createLabelBinding({ scheme, store: createMemoryGroupStore({ profile: 'labels' }) });
+    await expect(binding.save('m', ['slot:foo'])).rejects.toBeInstanceOf(LabelSaveError);
+    await expect(binding.save('m', ['labels:free'])).rejects.toBeInstanceOf(LabelSaveError);
+  });
+});
+
 describe('the store\'s profile', () => {
   it('a profile that cannot hold the model is refused when the binding is made', () => {
     for (const profile of ['filesystem', 'flatTags'] as const) {

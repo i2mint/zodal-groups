@@ -74,7 +74,11 @@ export interface LabelLayout {
   readonly separator?: string;
 }
 
-/** The payload key that marks a node as a label. */
+/**
+ * The payload key that marks a node as a label. An edit that replaces a label node's `payload`
+ * wholesale (to add a colour, say) drops it and the node stops being a label: merge into the
+ * payload instead. (Marking by structure instead is tracked in the follow-up issue.)
+ */
 export const LABEL_MARK = 'zodalLabel';
 
 const DEFAULT_FREE_ROOT = 'labels:free';
@@ -159,6 +163,12 @@ function indexOf(space: GroupSpace, scheme: LabelSchemeLike, L: Layout): Index {
   }
   for (const mark of scheme.marks ?? []) labels.add(mark.id);
   for (const [id, node] of space.nodes) if (isMarked(node)) labels.add(id);
+  // A node the scheme names that somebody else made is theirs, not a label: reads agree with
+  // labelSchemeDelta, which refuses it.
+  for (const id of [...labels]) {
+    const node = space.nodes.get(nodeId(id));
+    if (node && !isMarked(node)) labels.delete(id);
+  }
   // The roots are marked too, but they are not labels an item can hold.
   for (const id of [...labels]) if (id === L.free || id.startsWith(L.slotPrefix)) labels.delete(id);
   for (const id of labels) reserved.add(id);
@@ -242,6 +252,7 @@ function mostSpecific(held: Iterable<string>, L: Layout, families: ReadonlyMap<s
 export function labelsOf(space: GroupSpace, scheme: LabelSchemeLike, item: string, layout?: LabelLayout): string[] {
   const L = layoutOf(layout);
   const index = indexOf(space, scheme, L);
+  if (index.reserved.has(item)) return []; // a label, a slot root or the free root is not an item
   const held = edgesInto(space, nodeId(item))
     .filter((e) => isMembershipKind(space.profile, e.kind) && index.labels.has(e.parent))
     .map((e) => e.parent as string);
@@ -301,6 +312,9 @@ export function labelItemDelta(
   for (const label of want) {
     if (heldIds.has(label)) continue;
     const node = nodeId(label);
+    if (label === L.free || label.startsWith(L.slotPrefix)) {
+      throw new LabelSaveError(item, `${JSON.stringify(label)} is reserved for the slot and free-label roots.`);
+    }
     if (!index.labels.has(label) && !created(label)) {
       if (space.nodes.has(node)) {
         throw new LabelSaveError(item, `${JSON.stringify(label)} is the id of a node that is not a label.`);
