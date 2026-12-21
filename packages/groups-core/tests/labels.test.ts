@@ -12,6 +12,7 @@ import {
   labelsOf,
   labelSchemeDelta,
   LabelSaveError,
+  LabelSchemeError,
 } from '../src/labels.js';
 import { applyDelta, createGroupSpace, createMemoryGroupStore, isGroup, nodeId, type GroupSpace } from '../src/index.js';
 
@@ -115,7 +116,7 @@ describe('a label controller over a store', () => {
   });
 
   it('a bulk change over many items is one write, and none of its saves fails', async () => {
-    const { store, binding, controller } = await make();
+    const { store, binding } = await make();
     const saves: Promise<unknown>[] = [];
     const base = createLabelBinding({ scheme, store });
     const spy = { ...base, save: (id: string, labels: readonly string[]) => { const p = base.save(id, labels); saves.push(p); return p; } };
@@ -126,7 +127,19 @@ describe('a label controller over a store', () => {
     await Promise.all(saves);
     expect(Object.keys(await binding.labels())).toHaveLength(25);
     expect((await store.loadVersioned!()).space.revision).toBe(before + 1);
-    expect(controller).toBeDefined();
+  });
+
+  it('a batch the store refuses is retried item by item: the bad one rejects, the rest land', async () => {
+    const { binding } = await make();
+    const results = await Promise.allSettled([
+      binding.save('ok-1', ['archive/done']),
+      binding.save('bad', ['archive/done', 'save/read']), // two families of one slot: the store refuses
+      binding.save('ok-2', ['star']),
+    ]);
+    expect(results.map((r) => r.status)).toEqual(['fulfilled', 'rejected', 'fulfilled']);
+    const bad = (results[1] as PromiseRejectedResult).reason;
+    expect(bad.violations[0]?.code).toBe('maxPerFamily');
+    expect(Object.keys(await binding.labels()).sort()).toEqual(['ok-1', 'ok-2']);
   });
 
   it('a bulk change where one item is refused rejects that save and keeps the others', async () => {
@@ -195,12 +208,59 @@ describe('ids that look alike', () => {
   });
 });
 
+describe('changing the scheme', () => {
+  const v2: LabelScheme = defineLabelScheme({
+    families: [
+      { id: 'archive', name: 'Archive', slot: 'other', labels: [{ id: 'archive/done', name: 'Done' }] },
+      { id: 'save', name: 'Save', slot: 'triage', labels: [{ id: 'save/read', name: 'Read' }] },
+      { id: 'star', name: 'Star' },
+    ],
+  });
+
+  it('a family moved to another slot loses its old slot edge, and saves keep working', async () => {
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    await createLabelBinding({ scheme, store }).save('a', ['archive/done']);
+    const binding = createLabelBinding({ scheme: v2, store });
+    await binding.save('b', ['star']);
+    const space = await store.load();
+    expect(space.edges.has(`label:${JSON.stringify(['slot:triage', 'archive'])}` as never)).toBe(false);
+    expect(space.edges.has(`label:${JSON.stringify(['slot:other', 'archive'])}` as never)).toBe(true);
+    expect(await binding.labelsOf('a')).toEqual(['archive/done']);
+  });
+
+  it('the scheme is installed once per write, not once per item', async () => {
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    const binding = createLabelBinding({ scheme, store });
+    const before = (await store.load()).revision;
+    await Promise.all(['a', 'b', 'c', 'd'].map((id) => binding.save(id, ['star'])));
+    expect((await store.load()).revision).toBe(before + 1);
+  });
+
+  it('a node the scheme names that is already somebody\'s group is refused, not adopted', () => {
+    const s = apply(space0(), { addedNodes: [{ id: nodeId('star') }] });
+    expect(() => labelSchemeDelta(s, scheme)).toThrow(LabelSchemeError);
+    expect(() => labelItemDelta(s, scheme, 'm', ['star'])).toThrow(LabelSchemeError);
+  });
+
+  it('a slot root or the free root is not a label an item can hold', async () => {
+    const binding = createLabelBinding({ scheme, store: createMemoryGroupStore({ profile: 'labels' }) });
+    await binding.save('m', ['star']);
+    await expect(binding.save('m', ['slot:triage'])).rejects.toBeInstanceOf(LabelSaveError);
+    await expect(binding.save('m', ['labels:free'])).rejects.toBeInstanceOf(LabelSaveError);
+  });
+});
+
 describe('the store\'s profile', () => {
   it('a profile that cannot hold the model is refused when the binding is made', () => {
     for (const profile of ['filesystem', 'flatTags'] as const) {
       expect(() => createLabelBinding({ scheme, store: createMemoryGroupStore({ profile }) })).toThrow(/cannot hold labels/);
     }
     expect(() => createLabelBinding({ scheme, store: createMemoryGroupStore({ profile: 'polyhierarchy' }) })).not.toThrow();
+    // maxDepth counts nested groups: slot > family > label is two levels.
+    const shallow = createMemoryGroupStore({ profile: 'polyhierarchy', overrides: { maxDepth: 2 } });
+    expect(() => createLabelBinding({ scheme, store: shallow })).not.toThrow();
+    const tooShallow = createMemoryGroupStore({ profile: 'polyhierarchy', overrides: { maxDepth: 1 } });
+    expect(() => createLabelBinding({ scheme, store: tooShallow })).toThrow(/maxDepth 1/);
   });
 });
 
@@ -222,7 +282,9 @@ describe('a second writer', () => {
 
     sabotage = Infinity;
     const stubborn = createLabelBinding({ scheme, store: raced, conflictRetries: 1 });
-    await expect(stubborn.save('n', ['star'])).rejects.toBeInstanceOf(LabelSaveError);
+    const lost = await stubborn.save('n', ['star']).catch((e) => e);
+    expect(lost).toBeInstanceOf(LabelSaveError);
+    expect(lost.violations.map((v: { code: string }) => v.code)).toContain('conflict');
   });
 
   it('a refused write rejects the save, so the controller takes its change back', async () => {

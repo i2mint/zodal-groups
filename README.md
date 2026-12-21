@@ -152,7 +152,7 @@ const binding = createLabelBinding({ scheme, store });          // any GroupStor
 const controller = createLabelController({
   scheme,
   labels: await binding.labels(),                                 // edges -> flat lists
-  save: (id, labels) => binding.save(id, labels),                 // one atomic delta per item
+  save: (id, labels) => binding.save(id, labels),                 // saves of one tick, one write
 });
 controller.apply(['m1', 'm2'], 'archive/done');                   // bulk, one undo
 ```
