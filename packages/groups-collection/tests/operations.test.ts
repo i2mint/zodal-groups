@@ -111,6 +111,10 @@ describe('a record that cannot be read', () => {
     const guessed = defineTaggedCollection<Item>({ provider: estimate, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
     expect((await guessed.create({ id: 'r23', title: 'again' } as Item)).failed).toMatchObject([{ id: 'r23', code: 'exists' }]);
     expect((await guessed.create({ id: 'new', title: 'N' } as Item)).failed).toMatchObject([{ id: 'new', code: 'recordRead' }]);
+
+    const numbers = { ...createInMemoryProvider([{ id: 1, title: 'one' }] as never[], { idField: 'id' }), getOne: down };
+    const tc = defineTaggedCollection<Item>({ provider: numbers, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
+    expect((await tc.create({ id: 1, title: 'again' } as never)).failed).toMatchObject([{ id: '1', code: 'exists' }]);
   });
 
   it('a server that ignores the page asked for, or refuses one past the end, does not hold `load`', async () => {
@@ -127,10 +131,6 @@ describe('a record that cannot be read', () => {
       await tc.load();
       expect(calls).toBeLessThanOrEqual(3);
     }
-
-    const numbers = { ...createInMemoryProvider([{ id: 1, title: 'one' }] as never[], { idField: 'id' }), getOne: down };
-    const tc = defineTaggedCollection<Item>({ provider: numbers, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
-    expect((await tc.create({ id: 1, title: 'again' } as never)).failed).toMatchObject([{ id: '1', code: 'exists' }]);
   });
 
   for (const { name, make: backing } of BACKINGS) {
