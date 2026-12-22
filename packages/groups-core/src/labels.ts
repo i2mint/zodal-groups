@@ -15,10 +15,15 @@
  * | `save(id, labels)`                    | one `EdgeDelta`: the difference, applied to a `GroupStore`    |
  *
  * **Which nodes are labels.** Every node this module creates carries `payload: { zodalLabel: true }`,
- * and a node the scheme names is a label too. A node is never taken for a label by the look of its
- * id (an item `archive/123` filed under `archive` is an item), and an item whose id is a label's, a
- * slot root or the free root is refused. A family dropped from the scheme keeps its marked nodes, so
- * the labels filed under it stay readable.
+ * and the edges it puts between label nodes have ids of their own (`label:[parent,child]`): a node
+ * with either is a label. A node is never taken for a label by the look of its id (an item
+ * `archive/123` filed under `archive` is an item), and an item whose id is a label's, a slot root or
+ * the free root is refused. A family dropped from the scheme keeps its nodes, so the labels filed
+ * under it stay readable, and leaves its slot.
+ *
+ * **When the scheme changes**, the edges this module made follow it: a label moves to the family that
+ * now names it, also one typed before that family existed, and a family leaves a slot it no longer
+ * shares. An edge somebody else made between label nodes is left alone.
  *
  * The scheme is read STRUCTURALLY (`LabelSchemeLike`): a `LabelScheme` from `@zodal/ui/logic` fits,
  * and this package stays free of `@zodal/ui`. Pure functions first (`labelsOf`, `labelItemDelta`),
@@ -81,9 +86,9 @@ export interface LabelLayout {
 }
 
 /**
- * The payload key that marks a node as a label. An edit that replaces a label node's `payload`
- * wholesale (to add a colour, say) drops it and the node stops being a label: merge into the
- * payload instead. (Marking by structure instead is tracked in the follow-up issue.)
+ * The payload key that marks a node as a label. A label whose `payload` was replaced wholesale (to
+ * add a colour, say) is still known by the edges this module made to or from it. Only a family with
+ * no slot and no labels has none: merge into its payload instead.
  */
 export const LABEL_MARK = 'zodalLabel';
 
@@ -129,6 +134,17 @@ const markedPayload = () => ({ [LABEL_MARK]: true });
 const isMarked = (node: Node | undefined): boolean =>
   typeof node?.payload === 'object' && node.payload !== null && (node.payload as Record<string, unknown>)[LABEL_MARK] === true;
 
+/** Did this module put this edge between two label nodes? */
+const isOwnEdge = (edge: Edge): boolean => edge.id.startsWith('label:') && edge.id === labelEdgeId(edge.parent, edge.child);
+
+/** Every node in the space that is a label, a slot root or the free root. */
+function labelNodesOf(space: GroupSpace): Set<string> {
+  const found = new Set<string>();
+  for (const [id, node] of space.nodes) if (isMarked(node)) found.add(id);
+  for (const edge of space.edges.values()) if (isOwnEdge(edge)) found.add(edge.parent).add(edge.child);
+  return found;
+}
+
 /** A save the store refused, or an item id that cannot be labelled. */
 export class LabelSaveError extends Error {
   override name = 'LabelSaveError';
@@ -155,6 +171,9 @@ interface Index {
   labels: Set<string>;
   /** Ids no item may take: labels, slot roots, the free root. */
   reserved: Set<string>;
+  /** Made by the write this index is for, and not in the space yet: label nodes, and items (an item's first edge makes its node). */
+  created: Set<string>;
+  items: Set<string>;
 }
 
 function indexOf(space: GroupSpace, scheme: LabelSchemeLike, L: Layout): Index {
@@ -168,17 +187,15 @@ function indexOf(space: GroupSpace, scheme: LabelSchemeLike, L: Layout): Index {
     if (family.slot !== undefined) reserved.add(L.slotId(family.slot));
   }
   for (const mark of scheme.marks ?? []) labels.add(mark.id);
-  for (const [id, node] of space.nodes) if (isMarked(node)) labels.add(id);
+  const known = labelNodesOf(space);
   // A node the scheme names that somebody else made is theirs, not a label: reads agree with
   // labelSchemeDelta, which refuses it.
-  for (const id of [...labels]) {
-    const node = space.nodes.get(nodeId(id));
-    if (node && !isMarked(node)) labels.delete(id);
-  }
+  for (const id of [...labels]) if (space.nodes.has(nodeId(id)) && !known.has(id)) labels.delete(id);
+  for (const id of known) labels.add(id);
   // The roots are marked too, but they are not labels an item can hold.
   for (const id of [...labels]) if (id === L.free || id.startsWith(L.slotPrefix)) labels.delete(id);
   for (const id of labels) reserved.add(id);
-  return { families, labels, reserved };
+  return { families, labels, reserved, created: new Set(), items: new Set() };
 }
 
 /** The scheme cannot be installed: a node it needs is somebody else's, or the store refused it. */
@@ -187,28 +204,29 @@ export class LabelSchemeError extends Error {
 }
 
 /**
- * The nodes and edges the scheme itself needs that `space` does not hold yet, and the slot edges it
- * no longer wants (a family moved to another slot, or out of its slot). Idempotent.
+ * The nodes and edges the scheme itself needs that `space` does not hold yet, and the edges of this
+ * module's own that it no longer wants: a slot a family has left (or that has another prefix now),
+ * the free root or the family a label was under before. Idempotent.
  *
  * @throws LabelSchemeError when a node the scheme names already exists and is not a label (a
  *   group of the caller's own, say): its members would read as labelled.
  */
 export function labelSchemeDelta(space: GroupSpace, scheme: LabelSchemeLike, layout?: LabelLayout): EdgeDelta {
   const L = layoutOf(layout);
-  const addedNodes: Node[] = [];
-  const added: Edge[] = [];
-  const removed: Edge['id'][] = [];
+  const known = labelNodesOf(space);
+  const addedNodes = new Map<string, Node>();
+  /** The parents the scheme gives each label node; a node that is not in it is not the scheme's. */
+  const wanted = new Map<string, Set<NodeId>>();
   const needNode = (node: Node) => {
-    const existing = space.nodes.get(node.id);
-    if (existing && !isMarked(existing)) {
-      throw new LabelSchemeError(`${JSON.stringify(node.id)} is already a node that is not a label: rename it, or the label.`);
-    }
-    if (!existing && !addedNodes.some((n) => n.id === node.id)) addedNodes.push(node);
+    if (space.nodes.has(node.id)) {
+      if (!known.has(node.id)) {
+        throw new LabelSchemeError(`${JSON.stringify(node.id)} is already a node that is not a label: rename it, or the label.`);
+      }
+    } else if (!addedNodes.has(node.id)) addedNodes.set(node.id, node);
   };
-  const needEdge = (parent: NodeId, child: NodeId) => {
-    // Whatever its id: moving a node away and back gives its edge a new one.
-    const isThere = edgesInto(space, child).some((e) => e.parent === parent && e.kind === CONTAINS);
-    if (!isThere) added.push(labelEdge(parent, child));
+  const place = (child: string, parent?: NodeId) => {
+    const parents = wanted.get(child) ?? new Set();
+    wanted.set(child, parent === undefined ? parents : parents.add(parent));
   };
   const named = (def: LabelDefLike): Node => ({
     id: nodeId(def.id),
@@ -216,31 +234,46 @@ export function labelSchemeDelta(space: GroupSpace, scheme: LabelSchemeLike, lay
     payload: markedPayload(),
   });
 
+  const families = new Set(scheme.families.map((f) => f.id));
+  const slots = new Set<string>();
   for (const family of scheme.families) {
     needNode(named(family));
-    const slot = family.slot !== undefined ? L.slotId(family.slot) : undefined;
-    if (slot !== undefined) {
+    if (family.slot !== undefined) {
+      const slot = L.slotId(family.slot);
+      slots.add(slot);
       needNode({ id: slot, label: family.slot, family: { maxPerItem: 1 }, payload: markedPayload() });
-      needEdge(slot, nodeId(family.id));
-    }
-    for (const edge of edgesInto(space, nodeId(family.id))) {
-      const stale = edge.id === labelEdgeId(edge.parent, family.id) && edge.parent !== slot && edge.parent.startsWith(L.slotPrefix);
-      if (stale) removed.push(edge.id);
-    }
+      place(family.id, slot);
+    } else place(family.id);
     for (const label of family.labels ?? []) {
       needNode(named(label));
-      needEdge(nodeId(family.id), nodeId(label.id));
+      place(label.id, nodeId(family.id));
     }
   }
-  if ((scheme.marks ?? []).length) {
-    needNode({ id: L.free, label: 'Labels', payload: markedPayload() });
-    for (const mark of scheme.marks ?? []) {
-      needNode(named(mark));
-      needEdge(L.free, nodeId(mark.id));
-    }
+  if ((scheme.marks ?? []).length) needNode({ id: L.free, label: 'Labels', payload: markedPayload() });
+  for (const mark of scheme.marks ?? []) {
+    needNode(named(mark));
+    place(mark.id, L.free);
+  }
+  // Labels people typed: one typed before its family existed is under the free root.
+  for (const { child } of edgesOf(space, L.free)) {
+    const head = L.headOf(child);
+    if (known.has(child) && !wanted.has(child) && head !== child && families.has(head)) place(child, nodeId(head));
+  }
+
+  const added: Edge[] = [];
+  const removed: Edge['id'][] = [];
+  for (const [child, parents] of wanted) {
+    const into = edgesInto(space, nodeId(child));
+    // Whatever the edge's id: moving a node away and back gives its edge a new one.
+    for (const parent of parents) if (!into.some((e) => e.parent === parent && e.kind === CONTAINS)) added.push(labelEdge(parent, nodeId(child)));
+    for (const edge of into) if (isOwnEdge(edge) && !parents.has(edge.parent)) removed.push(edge.id);
+  }
+  // A family dropped from the scheme leaves its slot, or it would go on excluding the others.
+  for (const slot of [...known].filter((id) => slots.has(id) || id.startsWith(L.slotPrefix))) {
+    for (const edge of edgesOf(space, nodeId(slot))) if (isOwnEdge(edge) && !wanted.has(edge.child)) removed.push(edge.id);
   }
   return {
-    ...(addedNodes.length ? { addedNodes } : {}),
+    ...(addedNodes.size ? { addedNodes: [...addedNodes.values()] } : {}),
     ...(added.length ? { added } : {}),
     ...(removed.length ? { removed } : {}),
   };
@@ -252,7 +285,8 @@ export interface LabelSchemePlan {
   readonly delta: EdgeDelta;
   /**
    * What keeps the rest out, empty when all of it is accepted. For a slot, one `maxPerFamily` for
-   * each item that holds labels of two or more of its families: `node` is the item. Anything else
+   * each item that holds labels of two or more of its families: `node` is the item (under a
+   * profile with nested items, it may hold one of them through the item it is in). Anything else
    * is about the label nodes themselves (a family someone moved under another group, say): no save
    * settles it, the node has to be moved back.
    */
@@ -270,8 +304,20 @@ export interface LabelSchemePlan {
 export function labelSchemePlan(space: GroupSpace, scheme: LabelSchemeLike, layout?: LabelLayout): LabelSchemePlan {
   const whole = labelSchemeDelta(space, scheme, layout);
   if (!canApply(space, whole).length) return { delta: whole, conflicts: [] };
-  const { added = [], ...rest } = whole;
-  const refusals = (edges: readonly Edge[]) => canApply(space, { ...rest, added: edges });
+  const { added = [], removed = [], ...nodes } = whole;
+  const { slotPrefix } = layoutOf(layout);
+  const isSlotEdge = (e: Edge) => e.parent.startsWith(slotPrefix);
+  const moved = new Set(added.filter((e) => !isSlotEdge(e)).map((e) => e.child));
+  /** The part with these edges: a label whose new place is refused keeps the one it has. */
+  const partWith = (edges: readonly Edge[]): EdgeDelta => {
+    const placed = new Set(edges.map((e) => e.child));
+    const gone = removed.filter((id) => {
+      const { child } = space.edges.get(id)!;
+      return !moved.has(child) || placed.has(child);
+    });
+    return { ...nodes, ...(edges.length ? { added: edges } : {}), ...(gone.length ? { removed: gone } : {}) };
+  };
+  const refusals = (edges: readonly Edge[]) => canApply(space, partWith(edges));
   const broken = refusals([]);
   if (broken.length) throw new LabelSchemeError(`The label scheme cannot be stored: ${messagesOf(broken)}`);
 
@@ -287,16 +333,14 @@ export function labelSchemePlan(space: GroupSpace, scheme: LabelSchemeLike, layo
     }
     return accepted;
   };
-  const { slotPrefix } = layoutOf(layout);
-  const isSlotEdge = (e: Edge) => e.parent.startsWith(slotPrefix);
   const labels = accept([], added.filter((e) => !isSlotEdge(e)));
   const inPlace = accept(labels, added.filter(isSlotEdge), (v) => v.code !== 'maxPerFamily');
   // Which items are in the way is asked of the whole slot: a part of it would hide some of them.
   const items = new Map(refusals(inPlace).map((v) => [JSON.stringify([v.code, v.family, v.node]), v]));
-  if (!items.size) return { delta: { ...rest, added: inPlace }, conflicts };
+  if (!items.size) return { delta: partWith(inPlace), conflicts };
   const structural = [...conflicts];
   const accepted = accept(labels, inPlace.slice(labels.length));
-  return { delta: { ...rest, ...(accepted.length ? { added: accepted } : {}) }, conflicts: [...structural, ...items.values()] };
+  return { delta: partWith(accepted), conflicts: [...structural, ...items.values()] };
 }
 
 const messagesOf = (violations: readonly Violation[]): string => violations.map((v) => v.message).join(' ');
@@ -358,47 +402,68 @@ export function labelItemDelta(
   layout?: LabelLayout,
   options: { /** Add what the scheme lacks in `space` to the delta. Default true. */ installScheme?: boolean } = {},
 ): EdgeDelta {
-  if (options.installScheme !== false) return labelItemsDelta(space, scheme, new Map([[item, labels]]), layout);
   const L = layoutOf(layout);
-  const index = indexOf(space, scheme, L);
+  const one = (base: GroupSpace) => itemDelta(base, indexOf(base, scheme, L), L, item, labels);
+  if (options.installScheme === false) return one(space);
+  const { base, plan } = withScheme(space, scheme, layout);
+  const own = one(base);
+  // One the space refuses is given all the same: the store will say why.
+  const after = applyDelta(base, own);
+  return concatDeltas([plan.delta, own, ...(after.ok ? [restOfScheme(plan, after.value, scheme, layout)] : [])]);
+}
+
+/**
+ * One item's part, against the space the scheme is in. What it creates goes into `index`, so the
+ * next item of the same write finds it: nothing has to be applied or indexed between two items.
+ */
+function itemDelta(space: GroupSpace, index: Index, L: Layout, item: string, labels: readonly string[]): EdgeDelta {
   if (index.reserved.has(item)) throw new LabelSaveError(item, 'that id is a label, a slot or the free-label root, not an item.');
-  const addedNodes: Node[] = [];
-  const added: Edge[] = [];
-  const removed: Edge['id'][] = [];
   const itemId = nodeId(item);
   const want = new Set(labels);
-
   const held = edgesInto(space, itemId).filter((e) => isMembershipKind(space.profile, e.kind) && index.labels.has(e.parent));
   const heldIds = new Set(held.map((e) => e.parent as string));
-  for (const edge of held) if (!want.has(edge.parent)) removed.push(edge.id);
-
-  const created = (id: string) => addedNodes.some((n) => n.id === id);
-  for (const label of want) {
-    if (heldIds.has(label)) continue;
-    const node = nodeId(label);
+  const gained = [...want].filter((label) => !heldIds.has(label));
+  // All of it is checked before anything goes into the index: a refused item leaves nothing there.
+  for (const label of gained) {
     if (label === L.free || label.startsWith(L.slotPrefix)) {
       throw new LabelSaveError(item, `${JSON.stringify(label)} is reserved for the slot and free-label roots.`);
     }
-    if (!index.labels.has(label) && !created(label)) {
-      if (space.nodes.has(node)) {
-        throw new LabelSaveError(item, `${JSON.stringify(label)} is the id of a node that is not a label.`);
-      }
+    if (!index.labels.has(label) && (label === item || space.nodes.has(nodeId(label)) || index.items.has(label))) {
+      throw new LabelSaveError(item, `${JSON.stringify(label)} is the id of a node that is not a label.`);
+    }
+  }
+
+  const addedNodes: Node[] = [];
+  const added = new Map<string, Edge>();
+  const add = (edge: Edge) => {
+    if (!space.edges.has(edge.id)) added.set(edge.id, edge);
+  };
+  const create = (node: Node, isLabel = true) => {
+    addedNodes.push(node);
+    index.created.add(node.id);
+    index.reserved.add(node.id);
+    if (isLabel) index.labels.add(node.id);
+  };
+  for (const label of gained) {
+    const node = nodeId(label);
+    if (!index.labels.has(label)) {
       const head = L.headOf(label);
       if (head !== label && index.families.has(head)) {
-        addedNodes.push({ id: node, label: L.tailOf(label), payload: markedPayload() });
-        added.push(labelEdge(nodeId(head), node));
+        create({ id: node, label: L.tailOf(label), payload: markedPayload() });
+        add(labelEdge(nodeId(head), node));
       } else {
-        if (!space.nodes.has(L.free) && !created(L.free)) addedNodes.push({ id: L.free, label: 'Labels', payload: markedPayload() });
-        addedNodes.push({ id: node, payload: markedPayload() });
-        added.push(labelEdge(L.free, node));
+        if (!space.nodes.has(L.free) && !index.created.has(L.free)) create({ id: L.free, label: 'Labels', payload: markedPayload() }, false);
+        create({ id: node, payload: markedPayload() });
+        add(labelEdge(L.free, node));
       }
     }
-    added.push({ id: itemEdgeId(item, label), parent: node, child: itemId, kind: CONTAINS });
+    add({ id: itemEdgeId(item, label), parent: node, child: itemId, kind: CONTAINS });
   }
-  const unique = [...new Map(added.map((e) => [e.id, e])).values()].filter((e) => !space.edges.has(e.id));
+  if (added.size) index.items.add(item);
+  const removed = held.filter((e) => !want.has(e.parent)).map((e) => e.id);
   return {
     ...(addedNodes.length ? { addedNodes } : {}),
-    ...(unique.length ? { added: unique } : {}),
+    ...(added.size ? { added: [...added.values()] } : {}),
     ...(removed.length ? { removed } : {}),
   };
 }
@@ -417,29 +482,72 @@ function concatDeltas(deltas: readonly EdgeDelta[]): EdgeDelta {
   return out as EdgeDelta;
 }
 
-/** The scheme and every wanted item's labels as one delta, each part computed on the space the earlier ones leave. */
+/**
+ * The space with the part of the scheme it accepts. The scheme goes in once per write, ahead of the
+ * items: whole, every save would be refused for what another item holds.
+ */
+function withScheme(space: GroupSpace, scheme: LabelSchemeLike, layout?: LabelLayout): { base: GroupSpace; plan: LabelSchemePlan } {
+  const plan = labelSchemePlan(space, scheme, layout);
+  return { base: applied(space, plan.delta), plan };
+}
+
+/** What more of the scheme goes in after the items: they may be the ones that were in the way. */
+const restOfScheme = (plan: LabelSchemePlan, after: GroupSpace, scheme: LabelSchemeLike, layout?: LabelLayout): EdgeDelta =>
+  plan.conflicts.length ? labelSchemePlan(after, scheme, layout).delta : {};
+
+/** `space` with a delta it is known to accept. */
+function applied(space: GroupSpace, delta: EdgeDelta): GroupSpace {
+  if (isEmptyDelta(delta)) return space;
+  const next = applyDelta(space, delta);
+  if (!next.ok) throw new Error(`labels: ${messagesOf(next.violations)}`);
+  return next.value;
+}
+
+/**
+ * The scheme and the wanted items' labels as one delta, without the items the space refuses, and
+ * why for each of those. The space is indexed and copied once when all go in, and a few times more
+ * for each that does not: the items are halved to find it.
+ */
 function labelItemsDelta(
   space: GroupSpace,
   scheme: LabelSchemeLike,
   wanted: ReadonlyMap<string, readonly string[]>,
   layout?: LabelLayout,
-): EdgeDelta {
-  let current = space;
-  const deltas: EdgeDelta[] = [];
-  const add = (delta: EdgeDelta) => {
+): { delta: EdgeDelta; refused: Map<string, LabelSaveError> } {
+  const L = layoutOf(layout);
+  const { base, plan } = withScheme(space, scheme, layout);
+  const deltas = [plan.delta];
+  const refused = new Map<string, LabelSaveError>();
+  let current = base;
+  const take = (items: readonly string[]) => {
+    const index = indexOf(current, scheme, L);
+    const good: string[] = [];
+    const parts: EdgeDelta[] = [];
+    for (const item of items) {
+      try {
+        parts.push(itemDelta(current, index, L, item, wanted.get(item)!));
+        good.push(item);
+      } catch (error) {
+        if (!(error instanceof LabelSaveError)) throw error;
+        refused.set(item, error);
+      }
+    }
+    const delta = concatDeltas(parts);
     if (isEmptyDelta(delta)) return;
     const next = applyDelta(current, delta);
-    // A refusal is the model's (a slot, say): the store will say it again, so the error is its.
-    if (next.ok) current = next.value;
-    deltas.push(delta);
+    if (next.ok) {
+      current = next.value;
+      deltas.push(delta);
+    } else if (good.length === 1) refused.set(good[0]!, new LabelSaveError(good[0]!, next.violations));
+    else {
+      const half = good.length >> 1;
+      take(good.slice(0, half));
+      take(good.slice(half));
+    }
   };
-  // The scheme goes in once per write, ahead of the items: the part the space accepts, or every save
-  // would be refused for what another item holds.
-  const plan = labelSchemePlan(space, scheme, layout);
-  add(plan.delta);
-  for (const [item, labels] of wanted) add(labelItemDelta(current, scheme, item, labels, layout, { installScheme: false }));
-  if (plan.conflicts.length) add(labelSchemePlan(current, scheme, layout).delta); // these items may be the ones that were in the way
-  return concatDeltas(deltas);
+  take([...wanted.keys()]);
+  deltas.push(restOfScheme(plan, current, scheme, layout));
+  return { delta: concatDeltas(deltas), refused };
 }
 
 export interface LabelBindingOptions {
@@ -501,7 +609,7 @@ interface Waiting {
  * Bind a label scheme to a store. `createLabelController({ scheme, labels: await binding.labels(),
  * save: (id, labels) => binding.save(id, labels) })` then keeps the controller and the edges one
  * model: the controller's undo, toasts and slots work as before. Saves made in the same tick (a bulk
- * change) are written as one delta when the store accepts it.
+ * change) are written as one delta, without those the model refuses.
  */
 export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
   const { scheme, store, layout } = options;
@@ -534,28 +642,43 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
     }
   };
 
-  /** A batch as one write; if that fails for any reason, item by item, so each save gets its own answer. */
-  const flush = async (batch: readonly Waiting[]) => {
+  /**
+   * A batch as one write, without the items the model refuses. If the store does not take that one
+   * (it keeps losing the race, or has rules of its own), its halves, so each save gets its own answer.
+   * One that cannot be read, or cannot hold the scheme, fails for all of them at once.
+   */
+  const flush = async (batch: readonly Waiting[]): Promise<void> => {
     const wanted = new Map(batch.map((w) => [w.item, w.labels] as const)); // the last save of an item wins
-    let failed = false;
+    let refused = new Map<string, LabelSaveError>();
+    let planned = false;
+    let failure: { error: unknown } | undefined;
     try {
-      failed = (await write((space) => labelItemsDelta(space, scheme, wanted, layout))) !== undefined;
-    } catch {
-      failed = true; // a bad item id in the batch, or the store threw: settle each save on its own
+      const violations = await write((space) => {
+        planned = false;
+        const plan = labelItemsDelta(space, scheme, wanted, layout);
+        refused = plan.refused;
+        planned = true;
+        return plan.delta;
+      });
+      if (violations) failure = { error: violations };
+    } catch (error) {
+      failure = { error };
     }
-    if (!failed) {
-      for (const w of batch) w.resolve();
+    const rest = batch.filter((w) => !refused.has(w.item));
+    for (const w of batch) if (refused.has(w.item)) w.reject(refused.get(w.item));
+    if (!failure) {
+      for (const w of rest) w.resolve();
       return;
     }
-    for (const w of batch) {
-      try {
-        const one = await write((space) => labelItemDelta(space, scheme, w.item, w.labels, layout));
-        if (one) w.reject(new LabelSaveError(w.item, one));
-        else w.resolve();
-      } catch (error) {
-        w.reject(error);
-      }
+    const items = [...new Set(rest.map((w) => w.item))];
+    if (!planned || items.length < 2) {
+      const { error } = failure;
+      for (const w of rest) w.reject(Array.isArray(error) ? new LabelSaveError(w.item, error as Violation[]) : error);
+      return;
     }
+    const first = new Set(items.slice(0, items.length >> 1));
+    await flush(rest.filter((w) => first.has(w.item)));
+    await flush(rest.filter((w) => !first.has(w.item)));
   };
 
   let waiting: Waiting[] = [];
