@@ -26,7 +26,7 @@
  *
  * **A scheme that gets stricter.** When two families come to share a slot and an item already holds
  * both, the slot cannot take them both. `labelSchemePlan` gives the part of the scheme the space
- * accepts, and the violations that keep the rest out (each names an item). A binding writes that part
+ * accepts, and what keeps the rest out (for a slot, each item in the way). A binding writes that part
  * and tries the rest again at each save, so other items' saves go on; `binding.installScheme()` tells
  * which items to change.
  *
@@ -206,7 +206,9 @@ export function labelSchemeDelta(space: GroupSpace, scheme: LabelSchemeLike, lay
     if (!existing && !addedNodes.some((n) => n.id === node.id)) addedNodes.push(node);
   };
   const needEdge = (parent: NodeId, child: NodeId) => {
-    if (!space.edges.has(labelEdgeId(parent, child))) added.push(labelEdge(parent, child));
+    // Whatever its id: moving a node away and back gives its edge a new one.
+    const isThere = edgesInto(space, child).some((e) => e.parent === parent && e.kind === CONTAINS);
+    if (!isThere) added.push(labelEdge(parent, child));
   };
   const named = (def: LabelDefLike): Node => ({
     id: nodeId(def.id),
@@ -249,31 +251,55 @@ export interface LabelSchemePlan {
   /** The part of {@link labelSchemeDelta} the space accepts. */
   readonly delta: EdgeDelta;
   /**
-   * What keeps the rest out, empty when all of it is accepted. For a slot, one `maxPerFamily` per
-   * item that holds labels of two of its families: `node` is the item.
+   * What keeps the rest out, empty when all of it is accepted. For a slot, one `maxPerFamily` for
+   * each item that holds labels of two or more of its families: `node` is the item. Anything else
+   * is about the label nodes themselves (a family someone moved under another group, say): no save
+   * settles it, the node has to be moved back.
    */
   readonly conflicts: readonly Violation[];
 }
 
 /**
  * {@link labelSchemeDelta} without the edges the space refuses. A slot whose families some item
- * holds two of takes the first of them only (in the scheme's order), until that item is changed.
+ * holds two of keeps the families already in it, then takes the others in the scheme's order while
+ * the data allows, until that item is changed.
  *
- * @throws LabelSchemeError as {@link labelSchemeDelta} does.
+ * @throws LabelSchemeError as {@link labelSchemeDelta} does, and when the space refuses the scheme's
+ *   nodes (a name that is no text): no part of it can be stored then.
  */
 export function labelSchemePlan(space: GroupSpace, scheme: LabelSchemeLike, layout?: LabelLayout): LabelSchemePlan {
   const whole = labelSchemeDelta(space, scheme, layout);
   if (!canApply(space, whole).length) return { delta: whole, conflicts: [] };
   const { added = [], ...rest } = whole;
-  const accepted: Edge[] = [];
+  const refusals = (edges: readonly Edge[]) => canApply(space, { ...rest, added: edges });
+  const broken = refusals([]);
+  if (broken.length) throw new LabelSchemeError(`The label scheme cannot be stored: ${messagesOf(broken)}`);
+
   const conflicts: Violation[] = [];
-  for (const edge of added) {
-    const refused = canApply(space, { ...rest, added: [...accepted, edge] });
-    if (refused.length) conflicts.push(...refused);
-    else accepted.push(edge);
-  }
-  return { delta: { ...rest, ...(accepted.length ? { added: accepted } : {}) }, conflicts };
+  /** `base` and as many of `more` as go with it, in order. */
+  const accept = (base: readonly Edge[], more: readonly Edge[], isRefusal: (v: Violation) => boolean = () => true): Edge[] => {
+    if (!refusals([...base, ...more]).some(isRefusal)) return [...base, ...more];
+    const accepted = [...base];
+    for (const edge of more) {
+      const refused = refusals([...accepted, edge]).filter(isRefusal);
+      if (refused.length) conflicts.push(...refused);
+      else accepted.push(edge);
+    }
+    return accepted;
+  };
+  const { slotPrefix } = layoutOf(layout);
+  const isSlotEdge = (e: Edge) => e.parent.startsWith(slotPrefix);
+  const labels = accept([], added.filter((e) => !isSlotEdge(e)));
+  const inPlace = accept(labels, added.filter(isSlotEdge), (v) => v.code !== 'maxPerFamily');
+  // Which items are in the way is asked of the whole slot: a part of it would hide some of them.
+  const items = new Map(refusals(inPlace).map((v) => [JSON.stringify([v.code, v.family, v.node]), v]));
+  if (!items.size) return { delta: { ...rest, added: inPlace }, conflicts };
+  const structural = [...conflicts];
+  const accepted = accept(labels, inPlace.slice(labels.length));
+  return { delta: { ...rest, ...(accepted.length ? { added: accepted } : {}) }, conflicts: [...structural, ...items.values()] };
 }
+
+const messagesOf = (violations: readonly Violation[]): string => violations.map((v) => v.message).join(' ');
 
 /** The label ids on `held`, most specific only: a family is dropped when one of its labels is held. */
 function mostSpecific(held: Iterable<string>, L: Layout, families: ReadonlyMap<string, unknown>): string[] {
@@ -316,7 +342,8 @@ export function allLabels(space: GroupSpace, scheme: LabelSchemeLike, layout?: L
 
 /**
  * The delta that makes `item` hold exactly `labels` (and, first, whatever of the scheme `space`
- * lacks and accepts, see {@link labelSchemePlan}): the edges of labels it no longer holds are removed, the ones it gains are added. A label
+ * lacks and accepts, see {@link labelSchemePlan}): the edges of labels it no longer holds are
+ * removed, the ones it gains are added. A label
  * outside the scheme becomes a marked node on the way in: under its family when its head names one
  * (`archive/q3`), else a free label. Empty when nothing changes.
  *
@@ -331,13 +358,13 @@ export function labelItemDelta(
   layout?: LabelLayout,
   options: { /** Add what the scheme lacks in `space` to the delta. Default true. */ installScheme?: boolean } = {},
 ): EdgeDelta {
+  if (options.installScheme !== false) return labelItemsDelta(space, scheme, new Map([[item, labels]]), layout);
   const L = layoutOf(layout);
   const index = indexOf(space, scheme, L);
   if (index.reserved.has(item)) throw new LabelSaveError(item, 'that id is a label, a slot or the free-label root, not an item.');
-  const base: EdgeDelta = options.installScheme === false ? {} : labelSchemePlan(space, scheme, layout).delta;
-  const addedNodes: Node[] = [...(base.addedNodes ?? [])];
-  const added: Edge[] = [...(base.added ?? [])];
-  const removed: Edge['id'][] = [...(base.removed ?? [])];
+  const addedNodes: Node[] = [];
+  const added: Edge[] = [];
+  const removed: Edge['id'][] = [];
   const itemId = nodeId(item);
   const want = new Set(labels);
 
@@ -390,6 +417,31 @@ function concatDeltas(deltas: readonly EdgeDelta[]): EdgeDelta {
   return out as EdgeDelta;
 }
 
+/** The scheme and every wanted item's labels as one delta, each part computed on the space the earlier ones leave. */
+function labelItemsDelta(
+  space: GroupSpace,
+  scheme: LabelSchemeLike,
+  wanted: ReadonlyMap<string, readonly string[]>,
+  layout?: LabelLayout,
+): EdgeDelta {
+  let current = space;
+  const deltas: EdgeDelta[] = [];
+  const add = (delta: EdgeDelta) => {
+    if (isEmptyDelta(delta)) return;
+    const next = applyDelta(current, delta);
+    // A refusal is the model's (a slot, say): the store will say it again, so the error is its.
+    if (next.ok) current = next.value;
+    deltas.push(delta);
+  };
+  // The scheme goes in once per write, ahead of the items: the part the space accepts, or every save
+  // would be refused for what another item holds.
+  const plan = labelSchemePlan(space, scheme, layout);
+  add(plan.delta);
+  for (const [item, labels] of wanted) add(labelItemDelta(current, scheme, item, labels, layout, { installScheme: false }));
+  if (plan.conflicts.length) add(labelSchemePlan(current, scheme, layout).delta); // these items may be the ones that were in the way
+  return concatDeltas(deltas);
+}
+
 export interface LabelBindingOptions {
   readonly scheme: LabelSchemeLike;
   /** Where the memberships live. Any `GroupStore`: memory, fs, http, or one under `groups-collection`. */
@@ -418,8 +470,9 @@ export interface LabelBinding {
    * Store the scheme's nodes and slots now rather than with the first save, as far as the data
    * allows. Resolves to what keeps the rest out (see {@link LabelSchemePlan.conflicts}): empty when
    * all of it is stored. Call it when the scheme may have become stricter, to know which items hold
-   * labels that now exclude each other; their saves and all others work meanwhile, and the rest of
-   * the scheme is stored with the first save that leaves no such item.
+   * labels that now exclude each other. Until those are changed, all saves work, and a slot with a
+   * family still out does not exclude that family's labels; the rest of the slot is stored with the
+   * first save that leaves no such item.
    */
   installScheme(): Promise<readonly Violation[]>;
 }
@@ -466,33 +519,6 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
     return { space: await store.load(), epoch: undefined as string | undefined };
   };
 
-  /** The deltas of every wanted item, each computed on the space the earlier ones leave. */
-  const batchDelta = (space: GroupSpace, wanted: ReadonlyMap<string, readonly string[]>): EdgeDelta => {
-    // The scheme is installed once per write, ahead of the items, not once per item: the part the
-    // space accepts, or every save would be refused for what another item holds.
-    const plan = labelSchemePlan(space, scheme, layout);
-    let current = space;
-    const deltas: EdgeDelta[] = [];
-    const install = (delta: EdgeDelta) => {
-      const installed = applyDelta(current, delta);
-      if (isEmptyDelta(delta) || !installed.ok) return;
-      current = installed.value;
-      deltas.push(delta);
-    };
-    install(plan.delta);
-    for (const [item, labels] of wanted) {
-      const delta = labelItemDelta(current, scheme, item, labels, layout, { installScheme: false });
-      if (isEmptyDelta(delta)) continue;
-      const next = applyDelta(current, delta);
-      // A refusal is the model's (a slot, say): the store will say it again, so the error is its.
-      if (next.ok) current = next.value;
-      deltas.push(delta);
-    }
-    // These items may be the ones that kept the rest out.
-    if (plan.conflicts.length) install(labelSchemePlan(current, scheme, layout).delta);
-    return concatDeltas(deltas);
-  };
-
   /** Write the delta `make` gives, re-reading on a conflict. Resolves to the violations when the store refuses. */
   const write = async (make: (space: GroupSpace) => EdgeDelta): Promise<readonly Violation[] | undefined> => {
     for (let attempt = 0; ; attempt++) {
@@ -513,7 +539,7 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
     const wanted = new Map(batch.map((w) => [w.item, w.labels] as const)); // the last save of an item wins
     let failed = false;
     try {
-      failed = (await write((space) => batchDelta(space, wanted))) !== undefined;
+      failed = (await write((space) => labelItemsDelta(space, scheme, wanted, layout))) !== undefined;
     } catch {
       failed = true; // a bad item id in the batch, or the store threw: settle each save on its own
     }
@@ -523,7 +549,7 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
     }
     for (const w of batch) {
       try {
-        const one = await write((space) => batchDelta(space, new Map([[w.item, w.labels]])));
+        const one = await write((space) => labelItemDelta(space, scheme, w.item, w.labels, layout));
         if (one) w.reject(new LabelSaveError(w.item, one));
         else w.resolve();
       } catch (error) {
@@ -534,6 +560,12 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
 
   let waiting: Waiting[] = [];
   let tail: Promise<void> = Promise.resolve();
+  const flushWaiting = () => {
+    if (!waiting.length) return;
+    const batch = waiting;
+    waiting = [];
+    tail = tail.then(() => flush(batch));
+  };
   return {
     async labels() {
       return allLabels(await store.load(), scheme, layout);
@@ -542,6 +574,7 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
       return labelsOf(await store.load(), scheme, item, layout);
     },
     installScheme() {
+      flushWaiting(); // the saves asked for before it go first
       const installed = tail.then(async () => {
         let conflicts: readonly Violation[] = [];
         const refused = await write((space) => {
@@ -549,7 +582,7 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
           conflicts = plan.conflicts;
           return plan.delta;
         });
-        if (refused) throw new LabelSchemeError(`The store refused the label scheme: ${refused.map((v) => v.message).join(' ')}`);
+        if (refused) throw new LabelSchemeError(`The store refused the label scheme: ${messagesOf(refused)}`);
         return conflicts;
       });
       tail = installed.then(() => undefined, () => undefined); // in turn with the saves
@@ -559,11 +592,7 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
       return new Promise<void>((resolve, reject) => {
         waiting.push({ item, labels, resolve, reject });
         if (waiting.length > 1) return; // this tick's flush is already queued
-        queueMicrotask(() => {
-          const batch = waiting;
-          waiting = [];
-          tail = tail.then(() => flush(batch));
-        });
+        queueMicrotask(flushWaiting);
       });
     },
   };

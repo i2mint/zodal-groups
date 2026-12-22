@@ -280,11 +280,63 @@ describe('changing the scheme', () => {
       expect(applyDelta(space, labelSchemeDelta(space, scheme)).ok).toBe(false);
     });
 
+    it('names every item in the way at once, each once, however many families share the slot', async () => {
+      const families = ['a', 'b', 'c'].map((id) => ({ id, name: id, labels: [{ id: `${id}/x`, name: 'x' }] }));
+      const store = createMemoryGroupStore({ profile: 'labels' });
+      const before = createLabelBinding({ scheme: defineLabelScheme({ families }), store });
+      await before.save('ab', ['a/x', 'b/x']);
+      await before.save('bc', ['b/x', 'c/x']);
+      await before.save('abc', ['a/x', 'b/x', 'c/x']);
+      const binding = createLabelBinding({ scheme: defineLabelScheme({ families: families.map((f) => ({ ...f, slot: 's' })) }), store });
+      const items = async () => (await binding.installScheme()).map((v) => v.node).sort();
+      expect(await items()).toEqual(['ab', 'abc', 'bc']);
+      await binding.save('abc', ['a/x']);
+      expect(await items()).toEqual(['ab', 'bc']);
+      await binding.save('ab', ['a/x']);
+      expect(await items()).toEqual(['bc']);
+      await binding.save('bc', ['c/x']);
+      expect(await items()).toEqual([]);
+      await expect(binding.save('ab', ['a/x', 'c/x'])).rejects.toBeInstanceOf(LabelSaveError);
+    });
+
+    it('labelItemDelta completes the slot when its own change settles the last item', async () => {
+      const space = await (await start()).store.load();
+      expect(slotEdges(apply(space, labelItemDelta(space, scheme, 'both', ['save/read'])))).toEqual(['archive', 'save']);
+    });
+
+    it('a scheme with a node the space refuses is refused whole, and nothing is written', async () => {
+      const { store, binding } = await start();
+      const { revision } = await store.load();
+      const broken = createLabelBinding({ scheme: { families: [{ id: 'new', name: 'New' }, { id: 'A', name: null as never }] }, store });
+      await expect(broken.save('n', ['new'])).rejects.toThrow(/expected a string, got null/);
+      await expect(broken.installScheme()).rejects.toBeInstanceOf(LabelSchemeError);
+      expect((await store.load()).revision).toBe(revision);
+      await binding.save('n', ['star']);
+      expect(await binding.labelsOf('n')).toEqual(['star']);
+    });
+
+    it('a family under its slot by an edge with another id is in place; one moved elsewhere is reported', async () => {
+      const store = createMemoryGroupStore({ profile: 'labels' });
+      const binding = createLabelBinding({ scheme, store });
+      await binding.installScheme();
+      const move = async (parent: string, id: string) => {
+        const space = await store.load();
+        const [edge] = [...space.edges.values()].filter((e) => e.child === 'archive');
+        const delta = { ...(space.nodes.has(nodeId('mine')) ? {} : { addedNodes: [{ id: nodeId('mine') }] }), removed: [edge!.id], added: [{ ...edge!, id: id as never, parent: nodeId(parent) }] };
+        expect((await store.apply(delta)).ok).toBe(true);
+      };
+      await move('mine', 'm1');
+      expect((await binding.installScheme()).map((v) => v.code)).toEqual(['maxParentsPerGroup']);
+      await binding.save('m', ['star']);
+      await move('slot:triage', 'm2');
+      expect(await binding.installScheme()).toEqual([]);
+      await expect(binding.save('m', ['archive/done', 'save/read'])).rejects.toBeInstanceOf(LabelSaveError);
+    });
+
     it('installScheme waits its turn after the saves, and one that fails does not hold up the next', async () => {
       const { store, binding } = await start();
       const order: string[] = [];
       const save = binding.save('both', ['star']).then(() => order.push('save'));
-      await Promise.resolve();
       const install = binding.installScheme().then((left) => order.push(`install ${left.length}`));
       await Promise.all([save, install]);
       expect(order).toEqual(['save', 'install 0']);
