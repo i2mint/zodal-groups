@@ -106,6 +106,28 @@ describe('a record that cannot be read', () => {
     const far = defineTaggedCollection<Item>({ provider: capped, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
     expect((await far.create({ id: 'r17', title: 'again' } as Item)).failed).toMatchObject([{ id: 'r17', code: 'exists' }]);
 
+    // A `total` that is wrong: too low, it is not the end; and it never makes an id free.
+    const estimate = { ...capped, getList: async (params: Parameters<typeof many.getList>[0]) => ({ ...(await capped.getList(params)), total: 20 }) };
+    const guessed = defineTaggedCollection<Item>({ provider: estimate, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
+    expect((await guessed.create({ id: 'r23', title: 'again' } as Item)).failed).toMatchObject([{ id: 'r23', code: 'exists' }]);
+    expect((await guessed.create({ id: 'new', title: 'N' } as Item)).failed).toMatchObject([{ id: 'new', code: 'recordRead' }]);
+  });
+
+  it('a server that ignores the page asked for, or refuses one past the end, does not hold `load`', async () => {
+    const rows = Array.from({ length: 5 }, (_, i) => ({ id: `r${i}`, title: `${i}` }) as Item);
+    for (const getPage of [() => rows, (page: number) => (page > 1 ? Promise.reject(Object.assign(new Error('HTTP 404'), { status: 404 })) : rows)]) {
+      let calls = 0;
+      const inner = createInMemoryProvider<Item>([]);
+      const provider = {
+        ...inner,
+        getCapabilities: () => ({ ...inner.getCapabilities!(), serverPagination: true, serverSort: false }),
+        getList: async ({ pagination }: Parameters<typeof inner.getList>[0]) => (calls++, { data: await getPage(pagination?.page ?? 1), total: 9000 }),
+      };
+      const tc = defineTaggedCollection<Item>({ provider, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
+      await tc.load();
+      expect(calls).toBeLessThanOrEqual(3);
+    }
+
     const numbers = { ...createInMemoryProvider([{ id: 1, title: 'one' }] as never[], { idField: 'id' }), getOne: down };
     const tc = defineTaggedCollection<Item>({ provider: numbers, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
     expect((await tc.create({ id: 1, title: 'again' } as never)).failed).toMatchObject([{ id: '1', code: 'exists' }]);

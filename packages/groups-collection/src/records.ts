@@ -13,7 +13,8 @@ import { canPushFilter } from './rule.js';
  * (`serverPagination`), is paged in its natural order (#67): one unpaged read of a large remote table
  * may be too heavy, or refused, and such a server's own order is what its pages are built on. Any
  * other is read in one unpaged call; if that comes back capped (fewer rows than `total`), it is paged
- * after all. A server may cap its pages below the size asked: the size it gave is then used. Unsorted pages are de-duplicated by id: the best an unsortable provider allows (a repeat
+ * after all. A server may cap its pages below the size asked: the size it gave is then used. One that
+ * ignores the page asked for ends the read at its second page with nothing new. Unsorted pages are de-duplicated by id: the best an unsortable provider allows (a repeat
  * is dropped; a skip cannot be seen).
  */
 export const readAll = async <T extends Record<string, unknown>>(
@@ -21,10 +22,16 @@ export const readAll = async <T extends Record<string, unknown>>(
   options: { pageSize: number; idField: string; filter?: FilterExpression },
 ): Promise<T[]> => (await readCounted(provider, options)).records;
 
-/** {@link readAll}, and whether it gave as many records as the provider counts. */
+/** A server's answer to a page past the last one. */
+const isPastTheEnd = (e: unknown): boolean => [404, 416].includes((e as { status?: number } | null)?.status as number);
+
+/**
+ * {@link readAll}, and whether it gave exactly as many records as the provider counts. `toTheEnd`
+ * does not take the provider's `total` for the end, but reads on to an empty or a short page.
+ */
 async function readCounted<T extends Record<string, unknown>>(
   provider: DataProvider<T>,
-  { pageSize, idField, filter }: { pageSize: number; idField: string; filter?: FilterExpression },
+  { pageSize, idField, filter, toTheEnd = false }: { pageSize: number; idField: string; filter?: FilterExpression; toTheEnd?: boolean },
 ): Promise<{ records: T[]; complete: boolean }> {
   const base = filter ? { filter } : {};
   const caps = provider.getCapabilities?.();
@@ -32,17 +39,28 @@ async function readCounted<T extends Record<string, unknown>>(
   let size = pageSize;
   if (!sortable && caps?.serverPagination !== true) {
     const all = await provider.getList(base);
-    if (!all.data.length || all.data.length >= all.total) return { records: all.data, complete: all.data.length >= all.total };
+    if (!all.data.length || all.data.length >= all.total) return { records: all.data, complete: all.data.length === all.total };
     // Capped: page no larger than the cap, or every page would come back short and end the loop.
     size = Math.min(pageSize, all.data.length);
   }
   const params = sortable ? { ...base, sort: [{ id: idField, desc: false }] } : base;
   const out = new Map<string, T>();
+  let counted = 0;
+  let repeats = 0;
   for (let page = 1; ; page++) {
-    const { data, total } = await provider.getList({ ...params, pagination: { page, pageSize: size } });
-    if (page === 1 && data.length && data.length < size && data.length < total) size = data.length;
+    const before = out.size;
+    const answer = await provider.getList({ ...params, pagination: { page, pageSize: size } }).catch((error: unknown) => {
+      if (page > 1 && isPastTheEnd(error)) return undefined;
+      throw error;
+    });
+    const data = answer?.data ?? [];
+    counted = answer?.total ?? counted;
+    if (page === 1 && data.length && data.length < size && data.length < counted) size = data.length;
     for (const r of data) if (!out.has(String(r[idField]))) out.set(String(r[idField]), r);
-    if (!data.length || data.length < size || page * size >= total) return { records: [...out.values()], complete: out.size >= total };
+    if (out.size === before) repeats++;
+    if (!data.length || data.length < size || repeats > 1 || (!toTheEnd && page * size >= counted)) {
+      return { records: [...out.values()], complete: out.size === counted };
+    }
   }
 }
 
@@ -53,8 +71,8 @@ export type RecordRead<T> = { record: T } | { missing: true } | { error: unknown
  * Read one record. A `getOne` rejected with `NotFound` (`@zodal/store` 0.3) says missing. Any other
  * rejection is ambiguous (an older provider's missing item, or a failed read), so the records are
  * listed: by id where the provider filters, else all of them. "Missing" is said only on evidence: a
- * filter that is refused, or answered with other records, proves nothing, nor does a list with fewer
- * records than it counts.
+ * filter that is refused, or answered with other records, proves nothing, nor does a list that does
+ * not give as many records as it counts.
  */
 export async function readRecord<T extends Record<string, unknown>>(
   { provider, idField, pageSize }: { provider: DataProvider<T>; idField: string; pageSize: number },
@@ -81,7 +99,7 @@ export async function readRecord<T extends Record<string, unknown>>(
       }
     }
     try {
-      const { records, complete } = await readCounted(provider, { pageSize, idField });
+      const { records, complete } = await readCounted(provider, { pageSize, idField, toTheEnd: true });
       const hit = hitIn(records);
       if (hit) return { record: hit };
       return complete ? { missing: true } : { error };
