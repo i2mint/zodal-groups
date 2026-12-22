@@ -23,7 +23,7 @@
  *
  * **When the scheme changes**, the edges this module made follow it: a label moves to the family that
  * now names it, also one typed before that family existed, and a family leaves a slot it no longer
- * shares. A label the scheme only stops listing stays in its family, and an edge somebody else made
+ * shares. A label the scheme only stops listing stays in its family, unless its name gives another, and an edge somebody else made
  * between label nodes is left alone. So a store takes ONE scheme at a time: a family the scheme does
  * not name counts as dropped, and leaves its slot. Bindings with different schemes need a store each.
  *
@@ -90,8 +90,9 @@ export interface LabelLayout {
 /**
  * The payload key that marks a node as a label. A label whose `payload` was replaced wholesale (to
  * add a colour, say) is still known by the edges this module made to or from it, and gets the mark
- * back with the next save. Only a family with no slot and no labels has no such edge: merge into its
- * payload instead.
+ * back with the next save. A payload that is a text, a number or a list has no room for it: such a
+ * label is known by its edges alone, and one the scheme drops goes under the free root. Only a family
+ * with no slot and no labels has no such edge: merge into its payload instead.
  */
 export const LABEL_MARK = 'zodalLabel';
 
@@ -137,6 +138,9 @@ const markedPayload = () => ({ [LABEL_MARK]: true });
 const isPlainObject = (x: unknown): boolean => typeof x === 'object' && x !== null && !Array.isArray(x);
 const isMarked = (node: Node | undefined): boolean =>
   typeof node?.payload === 'object' && node.payload !== null && (node.payload as Record<string, unknown>)[LABEL_MARK] === true;
+
+/** Can the mark go into its payload without losing what is there? Not into a text, a number or a list. */
+const canBeMarked = (node: Node): boolean => node.payload === undefined || node.payload === null || isPlainObject(node.payload);
 
 /** Did this module put this edge between two label nodes? */
 const isOwnEdge = (edge: Edge): boolean => edge.id.startsWith('label:') && edge.id === labelEdgeId(edge.parent, edge.child);
@@ -261,13 +265,13 @@ export function labelSchemeDelta(space: GroupSpace, scheme: LabelSchemeLike, lay
   for (const id of known) {
     const node = space.nodes.get(nodeId(id));
     // One whose payload was replaced gets its mark back, before the edges that tell it may go.
-    if (node && !isMarked(node) && (node.payload === undefined || isPlainObject(node.payload))) {
-      upsertNodes.push({ id: node.id, payload: { ...(node.payload as object | undefined), ...markedPayload() } });
+    if (node && !isMarked(node) && canBeMarked(node)) {
+      upsertNodes.push({ id: node.id, payload: { ...(node.payload as object | null | undefined), ...markedPayload() } });
     }
     // Labels people typed go to the family their name gives, once there is one, unless somebody filed them elsewhere.
     const head = L.headOf(id);
     if (wanted.has(id) || id === L.free || isSlot(id) || head === id || !families.has(head)) continue;
-    if (edgesInto(space, nodeId(id)).every(isOwnEdge)) place(id, nodeId(head));
+    if (edgesInto(space, nodeId(id)).every((e) => isOwnEdge(e) || !isMembershipKind(space.profile, e.kind))) place(id, nodeId(head));
   }
 
   const added: Edge[] = [];
@@ -281,6 +285,21 @@ export function labelSchemeDelta(space: GroupSpace, scheme: LabelSchemeLike, lay
   // A family dropped from the scheme leaves its slot, or it would go on excluding the others.
   for (const slot of [...known].filter(isSlot)) {
     for (const edge of edgesOf(space, nodeId(slot))) if (isOwnEdge(edge) && !wanted.has(edge.child)) removed.push(edge.id);
+  }
+  // A node that cannot carry the mark is told by its edges alone: the last of them is not taken away,
+  // but moved to the free root.
+  const gone = new Set(removed);
+  for (const id of known) {
+    const node = space.nodes.get(nodeId(id));
+    if (!node || isMarked(node) || canBeMarked(node)) continue;
+    const own = [...edgesInto(space, node.id), ...edgesOf(space, node.id)].filter(isOwnEdge);
+    if (!own.length || own.some((e) => !gone.has(e.id)) || added.some((e) => e.parent === node.id || e.child === node.id)) continue;
+    const underFree = own.find((e) => e.parent === L.free);
+    if (underFree) removed.splice(removed.indexOf(underFree.id), 1);
+    else {
+      needNode({ id: L.free, label: 'Labels', payload: markedPayload() });
+      added.push(labelEdge(L.free, node.id));
+    }
   }
   return {
     ...(addedNodes.size ? { addedNodes: [...addedNodes.values()] } : {}),
@@ -318,7 +337,11 @@ export function labelSchemePlan(space: GroupSpace, scheme: LabelSchemeLike, layo
   const { added = [], removed = [], ...nodes } = whole;
   const { slotPrefix, free } = layoutOf(layout);
   const isSlotEdge = (e: Edge) => e.parent.startsWith(slotPrefix) && e.parent !== free;
-  const moved = new Set(added.filter((e) => !isSlotEdge(e)).map((e) => e.child));
+  const hasMark = (id: NodeId) => {
+    const node = space.nodes.get(id);
+    return !node || isMarked(node) || canBeMarked(node);
+  };
+  const moved = new Set(added.filter((e) => !isSlotEdge(e) || !hasMark(e.child)).map((e) => e.child));
   /** The part with these edges: a label whose new place is refused keeps the one it has. */
   const partWith = (edges: readonly Edge[]): EdgeDelta => {
     const placed = new Set(edges.map((e) => e.child));
@@ -342,7 +365,16 @@ export function labelSchemePlan(space: GroupSpace, scheme: LabelSchemeLike, layo
     const byParent = new Map<string, Edge[]>();
     for (const edge of more) byParent.set(edge.parent, [...(byParent.get(edge.parent) ?? []), edge]);
     const accepted = [...base];
-    for (const together of byParent.values()) {
+    for (const siblings of byParent.values()) {
+      let together: readonly Edge[] = siblings;
+      if (together.length > 1 && refusals([...accepted, ...together]).some(isRefusal)) {
+        // First those that cannot go whatever the items hold (filed elsewhere, say): the others may do together.
+        together = together.filter((edge) => {
+          const refused = refusals([...accepted, edge]).filter((v) => isRefusal(v) && v.code !== 'maxPerFamily');
+          conflicts.push(...refused);
+          return !refused.length;
+        });
+      }
       if (together.length > 1 && !refusals([...accepted, ...together]).some(isRefusal)) {
         accepted.push(...together);
         continue;
@@ -535,23 +567,22 @@ function labelItemsDelta(
   scheme: LabelSchemeLike,
   wanted: ReadonlyMap<string, readonly string[]>,
   layout?: LabelLayout,
-): { delta: EdgeDelta; refused: Map<string, LabelSaveError> } {
+): { delta: EdgeDelta; refused: Map<string, unknown> } {
   const L = layoutOf(layout);
   const { base, plan } = withScheme(space, scheme, layout);
   const deltas = [plan.delta];
-  const refused = new Map<string, LabelSaveError>();
+  const refused = new Map<string, unknown>();
   let current = base;
   const take = (items: readonly string[]) => {
     const index = indexOf(current, scheme, L);
     /** Refused beside what the others make here (a label with this id, say): so only if that goes in. */
-    const beside = new Map<string, LabelSaveError>();
+    const beside = new Map<string, unknown>();
     const parts: EdgeDelta[] = [];
     for (const item of items) {
       try {
         parts.push(itemDelta(current, index, L, item, wanted.get(item)!));
       } catch (error) {
-        if (!(error instanceof LabelSaveError)) throw error;
-        beside.set(item, error);
+        beside.set(item, error); // whatever it is, it is this item's
       }
     }
     const delta = concatDeltas(parts);
@@ -654,7 +685,7 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
   /** Write the delta `make` gives, re-reading on a conflict. Resolves to the violations when the store refuses. */
   const write = async (make: (space: GroupSpace) => EdgeDelta): Promise<readonly Violation[] | undefined> => {
     for (let attempt = 0; ; attempt++) {
-      const { space, epoch } = await read();
+      const { space, epoch } = await read().catch(read); // once more: a store may fail for a moment
       const delta = make(space);
       if (isEmptyDelta(delta)) return undefined;
       const result = await store.apply(delta, {
@@ -669,10 +700,16 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
   /**
    * A batch as one write, without the items the model refuses. If the store does not take that one
    * (it keeps losing the race, or has rules of its own), its halves, so each save gets its own answer.
-   * One that cannot be read, or cannot hold the scheme, fails for all of them at once.
+   * One that cannot be read, or cannot hold the scheme, fails for all of them at once. A single save
+   * whose write throws is tried once more, as the halves are: it may have been stored all the same,
+   * which the second reading tells.
    */
-  const flush = async (batch: readonly Waiting[]): Promise<void> => {
-    const last = new Map(batch.map((w) => [w.item, w] as const)); // the last save of an item wins
+  const flush = async (batch: readonly Waiting[], isRetry = false): Promise<void> => {
+    const last = new Map<string, Waiting>(); // the last save of an item wins, and takes its turn then
+    for (const w of batch) {
+      last.delete(w.item);
+      last.set(w.item, w);
+    }
     const wanted = new Map([...last].map(([item, w]) => [item, w.labels] as const));
     let refused = new Map<string, unknown>();
     let isPlanned = false;
@@ -695,10 +732,11 @@ export function createLabelBinding(options: LabelBindingOptions): LabelBinding {
     }
     if (failure && last.size > 1) {
       const first = new Set([...last.keys()].slice(0, last.size >> 1));
-      await flush(batch.filter((w) => first.has(w.item)));
-      await flush(batch.filter((w) => !first.has(w.item)));
+      await flush(batch.filter((w) => first.has(w.item)), true);
+      await flush(batch.filter((w) => !first.has(w.item)), true);
       return;
     }
+    if (failure && !isRetry && !Array.isArray(failure.error)) return flush(batch, true);
     if (failure) for (const item of last.keys()) refused.set(item, Array.isArray(failure.error) ? new LabelSaveError(item, failure.error as Violation[]) : failure.error);
     for (const w of batch) {
       if (!refused.has(w.item)) w.resolve();
