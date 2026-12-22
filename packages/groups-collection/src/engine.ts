@@ -264,7 +264,11 @@ export async function execute<T extends Record<string, unknown>>(
       if (out.kind === 'ok') return true;
       if (out.kind === 'io' || out.kind === 'unknown' || attempt >= ctx.maxRetries) return false;
       await backoff(ctx.retryDelayMs, attempt);
-      await loadStore(rt);
+      try {
+        await loadStore(rt);
+      } catch {
+        return false; // reported as not restored, and the rest of the compensation goes on
+      }
       if (!applyDelta(rt.current, delta).ok) return false;
     }
   };
@@ -489,7 +493,15 @@ export async function execute<T extends Record<string, unknown>>(
       }
       // Someone else wrote: back off, rebuild from the operation's intent on the fresh state, re-validate.
       await backoff(ctx.retryDelayMs, retries - 1);
-      await loadStore(rt);
+      try {
+        await loadStore(rt);
+      } catch (e) {
+        await abandonAll({
+          code: 'storeWrite',
+          reason: `Space '${rt.name}': another writer changed the store, and reading it again to retry failed: ${message(e)}`,
+        });
+        break;
+      }
       const { dropped, all } = validate(rt);
       if (all) {
         await abandonAll(all);
