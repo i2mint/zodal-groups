@@ -1,7 +1,7 @@
 /**
  * Smart-group rules (D36): a `FilterExpression` from `@zodal/core` over the item records, stored on
- * the group's node. Checked before it is stored — `@zodal/store` evaluates an unknown operator as
- * "matches", so a typo would silently select the whole collection — and evaluated by asking the
+ * the group's node. Checked before it is stored — `@zodal/store` 0.2 evaluates an unknown operator as
+ * "matches", so a typo would silently select the whole collection (0.3 throws) — and evaluated by asking the
  * provider when it can filter on everything the rule names, locally otherwise.
  */
 

@@ -68,6 +68,56 @@ describe('a record that cannot be read', () => {
     expect((await tc.create({ id: 'a', title: 'again' } as Item)).failed).toMatchObject([{ id: 'a', code: 'exists' }]); // the list has it
     expect(calls).toEqual({ lists: 2, writes: 0 });
   });
+
+  it('a list that proves nothing does not make an id free: a filter that is ignored or refused, a number for an id', async () => {
+    const down = () => Promise.reject(new TypeError('fetch failed'));
+    const all = { data: [{ id: 'z' }, { id: 'a' }], total: 2 };
+    const providers = {
+      ignores: { getList: async ({ pagination: p }: { pagination?: { page: number; pageSize: number } }) => ({ ...all, data: p ? all.data.slice((p.page - 1) * p.pageSize, p.page * p.pageSize) : all.data }) },
+      refuses: { getList: async ({ filter }: { filter?: unknown }) => (filter ? Promise.reject(new Error('no filters')) : all) },
+      'says it cannot': { getList: async ({ filter }: { filter?: unknown }) => (filter ? { data: [], total: 0 } : all), getCapabilities: () => ({ serverFilter: false }) },
+    };
+    for (const [name, over] of Object.entries(providers)) {
+      let writes = 0;
+      const provider = { ...createInMemoryProvider<Item>([]), getCapabilities: undefined, getOne: down, create: async (x: Item) => (writes++, x), ...over };
+      const tc = defineTaggedCollection<Item>({ provider, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
+      expect((await tc.create({ id: 'a', title: 'again' } as Item)).failed, name).toMatchObject([{ id: 'a', code: 'exists' }]);
+      expect(writes, name).toBe(0);
+      expect((await tc.create({ id: 'new', title: 'N' } as Item)).failed, name).toEqual([]);
+    }
+    const numbers = { ...createInMemoryProvider([{ id: 1, title: 'one' }] as never[], { idField: 'id' }), getOne: down };
+    const tc = defineTaggedCollection<Item>({ provider: numbers, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
+    expect((await tc.create({ id: 1, title: 'again' } as never)).failed).toMatchObject([{ id: '1', code: 'exists' }]);
+  });
+
+  for (const { name, make: backing } of BACKINGS) {
+    it(`fails alone, and with what it is linked to (${name})`, async () => {
+      const b = await backing();
+      const inner = createInMemoryProvider<Item>(items(), { idField: 'id' });
+      const bad = new Set<string>();
+      let writes = 0;
+      const provider = {
+        ...inner,
+        getOne: (id: string) => (bad.has(id) ? Promise.reject(new Error('403')) : inner.getOne(id)),
+        getList: (p: Parameters<typeof inner.getList>[0]) => (bad.size ? Promise.reject(new Error('403')) : inner.getList(p)),
+        update: (id: string, patch: Partial<Item>) => (writes++, inner.update(id, patch)),
+        delete: (id: string) => (writes++, inner.delete(id)),
+      };
+      const tc = defineTaggedCollection<Item>({ provider, spaces: { tags: await b.space({ seed: items() }) } } as never);
+      await tc.load();
+      bad.add('b');
+      const r = await tc.tag(['a', 'b', 'c'], 'new');
+      expect(r.succeeded).toEqual(['a', 'c']);
+      expect(r.failed).toMatchObject([{ id: 'b', code: 'recordRead' }]);
+      expect([groupsOf(tc, 'a'), groupsOf(tc, 'b')].map((g) => g.includes('new'))).toEqual([true, false]);
+      writes = 0;
+      const merged = await tc.mergeItems('b', 'a');
+      expect(merged.failed.map((f) => f.code)).toEqual(['recordRead', 'recordRead']);
+      expect(writes).toBe(0);
+      expect(groupsOf(tc, 'b')).toContain('urgent');
+      await b.dispose();
+    });
+  }
 });
 
 for (const { name, make } of BACKINGS) {

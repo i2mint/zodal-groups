@@ -1,6 +1,6 @@
 {
   "name": "@zodal/groups-ui",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "Apache-2.0",
   "description": "Headless UI layer for zodal-groups: view descriptors, drag-intent model, renderer registry",
   "type": "module",

@@ -29,6 +29,7 @@ import { applyDelta, nodeId, type Edge, type EdgeDelta, type EdgeId, type GroupS
 import type { DataProvider } from '@zodal/store';
 import { combine, isEmptyDelta, partition, sameData } from './delta.js';
 import { commit, fieldGroups, isRecordEdge, loadStore, nextField, recordEdgeGroup, resyncEmbedded, type SpaceRuntime } from './spaces.js';
+import { readRecord } from './records.js';
 import type { CollectionInverse, Failure, ItemInverse, OperationResult, RecordOp } from './types.js';
 
 /** One item of an operation. `id` is replaced by the provider's id after a create without one. */
@@ -73,6 +74,8 @@ export interface Plan<T> {
 export interface EngineContext<T> {
   readonly provider: DataProvider<T>;
   readonly idField: string;
+  /** Records read per page. */
+  readonly pageSize: number;
   /** Ids of the records, kept for embedded spaces (a record's node is never collected as an emptied group). */
   readonly recordIds: Set<string>;
   readonly maxRetries: number;
@@ -308,29 +311,6 @@ export async function execute<T extends Record<string, unknown>>(
   const abandonAll = (f: FailureInfo): Promise<void> => abandon(units.map((u) => [u, f] as const), f);
 
   /**
-   * Read a record: `{ record }`, `{ missing }`, or `{ error }` when it cannot be known. A `getOne`
-   * rejected with `NotFound` (`@zodal/store` 0.3) says missing; any other rejection is ambiguous (an
-   * older provider's missing item, or a failed read), so it is confirmed with `getList`.
-   */
-  const readRecord = async (id: string): Promise<{ record: T } | { missing: true } | { error: unknown }> => {
-    try {
-      return { record: await ctx.provider.getOne(id) };
-    } catch (first) {
-      if ((first as { name?: unknown } | null)?.name === 'NotFound') return { missing: true };
-      try {
-        const { data } = await ctx.provider.getList({
-          filter: { field: ctx.idField, operator: 'eq', value: id },
-          pagination: { page: 1, pageSize: 1 },
-        });
-        const hit = data.find((r) => String(r[ctx.idField]) === id);
-        return hit ? { record: hit } : { missing: true };
-      } catch {
-        return { error: first };
-      }
-    }
-  };
-
-  /**
    * One unit's record write. A provider may write and THEN throw (a timeout on the response), so a
    * throw is never taken to mean "nothing happened": the record is read back, and the write counts
    * as done if its change is there, as failed if the record is as before, and as an unknown outcome
@@ -350,7 +330,7 @@ export async function execute<T extends Record<string, unknown>>(
         record = await ctx.provider.create(u.record.data);
       } catch (e) {
         if (u.id.startsWith(PENDING_ID)) return unknown('the create threw and the provider was to assign its id', e);
-        const found = await readRecord(u.id);
+        const found = await readRecord(ctx, u.id);
         if ('error' in found) return unknown('the create threw and reading it back failed', found.error);
         if ('missing' in found) return failedWrite(e);
         record = found.record; // it landed
@@ -371,7 +351,7 @@ export async function execute<T extends Record<string, unknown>>(
       try {
         await ctx.provider.delete(u.id);
       } catch (e) {
-        const found = await readRecord(u.id);
+        const found = await readRecord(ctx, u.id);
         if ('error' in found) return unknown('the delete threw and reading it back failed', found.error);
         if ('record' in found) return failedWrite(e);
         // gone: it landed
@@ -394,7 +374,7 @@ export async function execute<T extends Record<string, unknown>>(
     }
     // A provider has no revision to write against: read back, so a throw that landed is not
     // reported as failed, and a concurrent writer that replaced the field is not believed to hold ours.
-    const found = await readRecord(u.id);
+    const found = await readRecord(ctx, u.id);
     if ('error' in found) {
       return unknown(threw ? 'the update threw and reading it back failed' : 'reading it back after the update failed', found.error);
     }
@@ -432,12 +412,12 @@ export async function execute<T extends Record<string, unknown>>(
       // The DataProvider contract says create rejects an existing id, but older providers overwrite
       // or duplicate: check, so a create never clobbers a record (or its memberships).
       if (u.id.startsWith(PENDING_ID)) continue;
-      const found = await readRecord(u.id);
+      const found = await readRecord(ctx, u.id);
       if ('record' in found) drop(u, { code: 'exists', reason: `A record '${u.id}' already exists; nothing was written.` });
       else if ('error' in found) drop(u, unread(u.id, found.error));
       continue;
     }
-    const found = await readRecord(u.id);
+    const found = await readRecord(ctx, u.id);
     if ('record' in found) before.set(u.id, found.record);
     else drop(u, 'missing' in found ? { code: 'notFound', reason: `No record '${u.id}'.` } : unread(u.id, found.error));
   }
