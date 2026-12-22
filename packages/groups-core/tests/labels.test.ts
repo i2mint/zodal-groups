@@ -11,6 +11,7 @@ import {
   labelItemDelta,
   labelsOf,
   labelSchemeDelta,
+  labelSchemePlan,
   LabelSaveError,
   LabelSchemeError,
 } from '../src/labels.js';
@@ -226,6 +227,72 @@ describe('changing the scheme', () => {
     expect(space.edges.has(`label:${JSON.stringify(['slot:triage', 'archive'])}` as never)).toBe(false);
     expect(space.edges.has(`label:${JSON.stringify(['slot:other', 'archive'])}` as never)).toBe(true);
     expect(await binding.labelsOf('a')).toEqual(['archive/done']);
+  });
+
+  describe('made stricter than the data (#88)', () => {
+    /** `archive` and `save` do not exclude each other yet. */
+    const loose = defineLabelScheme({ ...scheme, families: scheme.families.map(({ slot: _slot, ...family }) => family) });
+    const slotEdges = (space: GroupSpace) =>
+      scheme.families.filter((f) => space.edges.has(`label:${JSON.stringify(['slot:triage', f.id])}` as never)).map((f) => f.id);
+    const start = async () => {
+      const store = createMemoryGroupStore({ profile: 'labels' });
+      const before = createLabelBinding({ scheme: loose, store });
+      await before.save('both', ['archive/done', 'save/read']);
+      await before.save('one', ['archive/done']);
+      return { store, binding: createLabelBinding({ scheme, store }) };
+    };
+
+    it('saves of other items work, one at a time and in bulk, and so do those of the item that breaks it', async () => {
+      const { store, binding } = await start();
+      const revision = (await store.load()).revision;
+      await Promise.all([binding.save('one', ['save/read']), binding.save('new', ['star', 'typed'])]);
+      expect((await store.load()).revision).toBe(revision + 1); // the batch was not refused
+      await binding.save('both', ['archive/done', 'save/read', 'star']);
+      expect(await binding.labels()).toEqual({ both: ['archive/done', 'save/read', 'star'], one: ['save/read'], new: ['star', 'typed'] });
+    });
+
+    it('installScheme says which items hold labels that exclude each other, and stores the rest', async () => {
+      const { store, binding } = await start();
+      const conflicts = await binding.installScheme();
+      expect(conflicts.map((v) => [v.code, v.node])).toEqual([['maxPerFamily', 'both']]);
+      expect(slotEdges(await store.load())).toEqual(['archive']);
+      const { revision } = await store.load();
+      expect(await binding.installScheme()).toEqual(conflicts);
+      expect((await store.load()).revision).toBe(revision); // nothing more to store
+    });
+
+    it('the save that settles the last such item stores the whole slot, which is enforced from then on', async () => {
+      const { store, binding } = await start();
+      await binding.save('one', ['star']);
+      expect(slotEdges(await store.load())).toEqual(['archive']);
+      await binding.save('both', ['save/read']);
+      expect(slotEdges(await store.load())).toEqual(['archive', 'save']);
+      expect(await binding.installScheme()).toEqual([]);
+      await expect(binding.save('one', ['archive/done', 'save/read'])).rejects.toBeInstanceOf(LabelSaveError);
+    });
+
+    it('labelItemDelta alone gives a delta the space accepts; labelSchemeDelta is still the whole scheme', async () => {
+      const space = await (await start()).store.load();
+      expect(labelsOf(apply(space, labelItemDelta(space, scheme, 'one', ['star'])), scheme, 'one')).toEqual(['star']);
+      const { delta, conflicts } = labelSchemePlan(space, scheme);
+      expect(conflicts).toHaveLength(1);
+      expect(applyDelta(space, delta).ok).toBe(true);
+      expect(applyDelta(space, labelSchemeDelta(space, scheme)).ok).toBe(false);
+    });
+
+    it('installScheme waits its turn after the saves, and one that fails does not hold up the next', async () => {
+      const { store, binding } = await start();
+      const order: string[] = [];
+      const save = binding.save('both', ['star']).then(() => order.push('save'));
+      await Promise.resolve();
+      const install = binding.installScheme().then((left) => order.push(`install ${left.length}`));
+      await Promise.all([save, install]);
+      expect(order).toEqual(['save', 'install 0']);
+      const refusing = createLabelBinding({ scheme, store: { ...createMemoryGroupStore({ profile: 'labels' }), apply: vi.fn(async () => ({ ok: false as const, violations: [{ code: 'malformed' as const, message: 'no.' }] })) } });
+      await expect(refusing.installScheme()).rejects.toThrow(LabelSchemeError);
+      await expect(refusing.save('m', ['star'])).rejects.toThrow(LabelSaveError);
+      expect((await store.load()).nodes.size).toBeGreaterThan(0);
+    });
   });
 
   it('the scheme is installed once per write, not once per item', async () => {
