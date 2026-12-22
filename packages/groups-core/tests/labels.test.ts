@@ -511,6 +511,54 @@ describe('a scheme that changes over data (#88)', () => {
     expect((await binding.labelsOf('m')).sort()).toEqual(['new', 'typed', 'work']);
   });
 
+  it('the mark is put back with the next save, so a label outlives the edges that told it', async () => {
+    const { store, binding } = bound(defineLabelScheme({ families: [{ id: 'archive', slot: 't' }, { id: 'home', slot: 't' }], marks: [{ id: 'seen' }] }));
+    await binding.save('m', ['archive', 'seen']);
+    await store.apply({ upsertNodes: ['archive', 'seen'].map((id) => ({ id: nodeId(id), payload: { colour: 'red' } })) });
+    const later = createLabelBinding({ scheme: { families: [{ id: 'home', slot: 't' }, { id: 'seen' }] }, store });
+    await later.save('other', ['home']);
+    expect((await later.labelsOf('m')).sort()).toEqual(['archive', 'seen']);
+    expect((await store.load()).nodes.get(nodeId('archive'))?.payload).toMatchObject({ colour: 'red', zodalLabel: true });
+    await binding.save('m', ['home']);
+    expect(await binding.labelsOf('m')).toEqual(['home']);
+  });
+
+  it('a label moves to the family its name gives from wherever this module put it, not from where somebody else did', async () => {
+    const { store, binding } = bound(homeOnly);
+    await binding.save('m', ['work/x', 'work/mine']);
+    const mine = [...(await store.load()).edges.values()].find((e) => e.child === 'work/mine' && e.parent === 'labels:free')!;
+    await store.apply({ removed: [mine.id], added: [{ ...mine, id: 'theirs' as never, parent: nodeId('elsewhere') }] });
+    const later = createLabelBinding({ scheme: work, store, layout: { freeRoot: 'free-2' } });
+    expect(await later.installScheme()).toEqual([]);
+    expect(edges(await store.load())).toEqual(expect.arrayContaining(['work>work/x', 'elsewhere>work/mine']));
+    await expect(later.save('m', ['work/x', 'home'])).rejects.toBeInstanceOf(LabelSaveError);
+    const job = createMemoryGroupStore({ profile: 'labels' });
+    await createLabelBinding({ scheme: { families: [{ id: 'job', labels: [{ id: 'work/x' }] }] }, store: job }).save('m', ['work/x']);
+    await expect(createLabelBinding({ scheme: work, store: job }).save('m', ['work/x', 'home'])).rejects.toBeInstanceOf(LabelSaveError);
+  });
+
+  it('a slot prefix the free root starts with does not take the free root for a slot', async () => {
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    const binding = createLabelBinding({ scheme: homeOnly, store, layout: { slotPrefix: 'labels:' } });
+    await binding.save('m', ['typed']);
+    await binding.save('n', ['home']);
+    expect(edges(await store.load())).toContain('labels:free>typed');
+  });
+
+  it('two labels that move together are no conflict of the item that holds both', async () => {
+    const scheme = (first: string[], second: string[]) => ({
+      families: [['a', first], ['b', second], ['c', []]].map(([id, labels]) => ({ id: id as string, slot: 't', labels: (labels as string[]).map((x) => ({ id: x })) })),
+    });
+    const store = createMemoryGroupStore({ profile: 'labels' });
+    const before = createLabelBinding({ scheme: scheme(['x', 'z', 'y'], []), store });
+    await Promise.all([before.save('m', ['x', 'z']), before.save('n', ['y'])]);
+    // `y` cannot move: `n` holds a label of `c` too, by an edge from before the slot.
+    const loose = createLabelBinding({ scheme: { families: scheme(['x', 'z', 'y'], []).families.map((f) => ({ ...f, slot: undefined })) }, store });
+    await loose.save('n', ['y', 'c']);
+    const conflicts = await createLabelBinding({ scheme: scheme([], ['x', 'z', 'y']), store }).installScheme();
+    expect([...new Set(conflicts.map((v) => v.node))]).toEqual(['n']);
+  });
+
   it('a label the scheme lists twice is no conflict; one out of place and one item in the way are both reported', async () => {
     const twice = { families: [{ id: 'work', slot: 'area', labels: [{ id: 'work/x' }, { id: 'work/x' }] }, { id: 'home', slot: 'area' }] };
     expect(await createLabelBinding({ scheme: twice, store: createMemoryGroupStore({ profile: 'labels' }) }).installScheme()).toEqual([]);
@@ -555,6 +603,28 @@ describe('bulk saves (#88)', () => {
     const results = await Promise.allSettled([binding.save('a', ['new']), binding.save('new', ['star']), binding.save('b', ['a']), binding.save('c', ['c']), binding.save('d', ['new'])]);
     expect(results.map((r) => r.status)).toEqual(['fulfilled', 'rejected', 'rejected', 'rejected', 'fulfilled']);
     expect(await binding.labels()).toEqual({ a: ['new'], d: ['new'] });
+  });
+
+  it('a save is not refused for what another refused save would have made', async () => {
+    const { store } = counted();
+    const binding = createLabelBinding({ scheme, store });
+    const all = (...saves: [string, string[]][]) => Promise.allSettled(saves.map(([id, labels]) => binding.save(id, labels))).then((r) => r.map((x) => x.status));
+    expect(await all(['a', ['archive', 'save', 'zed']], ['zed', ['archive']])).toEqual(['rejected', 'fulfilled']);
+    expect(await all(['p', ['archive', 'save']], ['q', ['p']])).toEqual(['rejected', 'fulfilled']);
+    expect(await binding.labels()).toEqual({ zed: ['archive'], q: ['p'] });
+    const { apply } = store;
+    store.apply = async (delta, ...rest) => { if (delta.addedNodes?.some((n) => n.id === 'odd')) throw new Error('no'); return apply(delta, ...rest); };
+    expect(await all(['r', ['odd']], ['odd', ['star']])).toEqual(['rejected', 'fulfilled']);
+  });
+
+  it('two saves of one item in one tick: the last wins; if it is refused, the one before it is stored', async () => {
+    const { store } = counted();
+    const binding = createLabelBinding({ scheme, store });
+    const all = (...lists: string[][]) => Promise.allSettled(lists.map((labels) => binding.save('a', labels))).then((r) => r.map((x) => x.status));
+    expect(await all(['archive'], ['save'])).toEqual(['fulfilled', 'fulfilled']);
+    expect(await binding.labelsOf('a')).toEqual(['save']);
+    expect(await all(['star'], ['archive'], ['archive', 'save'])).toEqual(['fulfilled', 'fulfilled', 'rejected']);
+    expect(await binding.labelsOf('a')).toEqual(['archive']);
   });
 
   it('a store that does not take the batch gets its halves; one that cannot be read fails them all with one read', async () => {
