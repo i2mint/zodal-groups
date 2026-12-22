@@ -308,13 +308,15 @@ export async function execute<T extends Record<string, unknown>>(
   const abandonAll = (f: FailureInfo): Promise<void> => abandon(units.map((u) => [u, f] as const), f);
 
   /**
-   * Read a record back: `{ record }`, `{ missing }`, or `{ error }` when it cannot be known. A
-   * rejected `getOne` is ambiguous (missing, or the read failed), so it is confirmed with `getList`.
+   * Read a record: `{ record }`, `{ missing }`, or `{ error }` when it cannot be known. A `getOne`
+   * rejected with `NotFound` (`@zodal/store` 0.3) says missing; any other rejection is ambiguous (an
+   * older provider's missing item, or a failed read), so it is confirmed with `getList`.
    */
-  const readBack = async (id: string): Promise<{ record: T } | { missing: true } | { error: unknown }> => {
+  const readRecord = async (id: string): Promise<{ record: T } | { missing: true } | { error: unknown }> => {
     try {
       return { record: await ctx.provider.getOne(id) };
     } catch (first) {
+      if ((first as { name?: unknown } | null)?.name === 'NotFound') return { missing: true };
       try {
         const { data } = await ctx.provider.getList({
           filter: { field: ctx.idField, operator: 'eq', value: id },
@@ -348,7 +350,7 @@ export async function execute<T extends Record<string, unknown>>(
         record = await ctx.provider.create(u.record.data);
       } catch (e) {
         if (u.id.startsWith(PENDING_ID)) return unknown('the create threw and the provider was to assign its id', e);
-        const found = await readBack(u.id);
+        const found = await readRecord(u.id);
         if ('error' in found) return unknown('the create threw and reading it back failed', found.error);
         if ('missing' in found) return failedWrite(e);
         record = found.record; // it landed
@@ -369,7 +371,7 @@ export async function execute<T extends Record<string, unknown>>(
       try {
         await ctx.provider.delete(u.id);
       } catch (e) {
-        const found = await readBack(u.id);
+        const found = await readRecord(u.id);
         if ('error' in found) return unknown('the delete threw and reading it back failed', found.error);
         if ('record' in found) return failedWrite(e);
         // gone: it landed
@@ -392,7 +394,7 @@ export async function execute<T extends Record<string, unknown>>(
     }
     // A provider has no revision to write against: read back, so a throw that landed is not
     // reported as failed, and a concurrent writer that replaced the field is not believed to hold ours.
-    const found = await readBack(u.id);
+    const found = await readRecord(u.id);
     if ('error' in found) {
       return unknown(threw ? 'the update threw and reading it back failed' : 'reading it back after the update failed', found.error);
     }
@@ -419,24 +421,25 @@ export async function execute<T extends Record<string, unknown>>(
     };
   };
 
+  const unread = (id: string, error: unknown): FailureInfo => ({
+    code: 'recordRead',
+    reason: `Record '${id}' could not be read (${message(error)}); nothing was written.`,
+  });
+
   // 1. read ─────────────────────────────────────────────────────────────────
   for (const u of [...units]) {
     if (u.record?.op === 'create') {
       // The DataProvider contract says create rejects an existing id, but older providers overwrite
       // or duplicate: check, so a create never clobbers a record (or its memberships).
       if (u.id.startsWith(PENDING_ID)) continue;
-      const exists = await ctx.provider.getOne(u.id).then(
-        () => true,
-        () => false,
-      );
-      if (exists) drop(u, { code: 'exists', reason: `A record '${u.id}' already exists; nothing was written.` });
+      const found = await readRecord(u.id);
+      if ('record' in found) drop(u, { code: 'exists', reason: `A record '${u.id}' already exists; nothing was written.` });
+      else if ('error' in found) drop(u, unread(u.id, found.error));
       continue;
     }
-    try {
-      before.set(u.id, await ctx.provider.getOne(u.id));
-    } catch (e) {
-      drop(u, { code: 'notFound', reason: `No record '${u.id}' (${message(e)}).` });
-    }
+    const found = await readRecord(u.id);
+    if ('record' in found) before.set(u.id, found.record);
+    else drop(u, 'missing' in found ? { code: 'notFound', reason: `No record '${u.id}'.` } : unread(u.id, found.error));
   }
   if (before.size) {
     for (const rt of plan.spaces) if (rt.mode === 'embedded') resyncEmbedded(rt, before as Map<string, Record<string, unknown>>);

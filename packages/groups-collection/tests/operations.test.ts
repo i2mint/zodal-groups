@@ -29,6 +29,47 @@ async function undoable(
   return r;
 }
 
+describe('a record that cannot be read', () => {
+  const make = async () => {
+    const inner = createInMemoryProvider<Item>([{ id: 'a', title: 'A' } as Item], { idField: 'id' });
+    const calls = { lists: 0, writes: 0 };
+    const answer: { getOne?: () => Promise<Item>; getList?: () => ReturnType<typeof inner.getList> } = {};
+    const provider = {
+      ...inner,
+      getOne: (id: string) => (answer.getOne ?? (() => inner.getOne(id)))(),
+      getList: (params: Parameters<typeof inner.getList>[0]) => (calls.lists++, (answer.getList ?? (() => inner.getList(params)))()),
+      create: (item: Partial<Item>) => (calls.writes++, inner.create(item)),
+      update: (id: string, patch: Partial<Item>) => (calls.writes++, inner.update(id, patch)),
+      delete: (id: string) => (calls.writes++, inner.delete(id)),
+    };
+    const tc = defineTaggedCollection<Item>({ provider, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
+    await tc.tag(['a'], 'work'); // the spaces are read
+    Object.assign(calls, { lists: 0, writes: 0 });
+    return { tc, calls, answer };
+  };
+
+  it('is a failed read, not a missing or a free id: nothing is written', async () => {
+    const { tc, calls, answer } = await make();
+    answer.getOne = answer.getList = () => Promise.reject(new TypeError('fetch failed'));
+    const failure = [{ id: 'a', code: 'recordRead', reason: expect.stringContaining('fetch failed') }];
+    expect((await tc.create({ id: 'a', title: 'again' } as Item)).failed).toMatchObject(failure);
+    expect((await tc.tag(['a'], 'urgent')).failed).toMatchObject(failure);
+    expect((await tc.deleteItem('a')).failed).toMatchObject(failure);
+    expect(calls.writes).toBe(0);
+  });
+
+  it('NotFound is believed; another rejection is confirmed with getList', async () => {
+    const { tc, calls, answer } = await make();
+    answer.getOne = () => Promise.reject(Object.assign(new Error('x'), { name: 'NotFound' }));
+    expect((await tc.tag(['zz'], 'urgent')).failed).toMatchObject([{ id: 'zz', code: 'notFound' }]);
+    expect(calls.lists).toBe(0);
+    answer.getOne = () => Promise.reject(new Error('no such row'));
+    expect((await tc.tag(['zz'], 'urgent')).failed).toMatchObject([{ id: 'zz', code: 'notFound' }]);
+    expect((await tc.create({ id: 'a', title: 'again' } as Item)).failed).toMatchObject([{ id: 'a', code: 'exists' }]); // the list has it
+    expect(calls).toEqual({ lists: 2, writes: 0 });
+  });
+});
+
 for (const { name, make } of BACKINGS) {
   describe(`operations — ${name}`, () => {
     let backing: Backing;
