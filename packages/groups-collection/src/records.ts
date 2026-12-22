@@ -15,7 +15,8 @@ import { canPushFilter } from './rule.js';
  * other is read in one unpaged call; if that comes back capped (fewer rows than `total`), it is paged
  * after all. A server may cap its pages below the size asked: the size it gave is then used. One that
  * ignores the page asked for ends the read at its second page in a row with nothing new. A page that
- * cannot be read fails the whole read; one the server says is past the last ends it. Unsorted pages are
+ * cannot be read fails the whole read, unless all that is counted is already there; one the server
+ * says is past the last ends it. Unsorted pages are
  * de-duplicated by id: the best an unsortable provider allows (a repeat is dropped; a skip cannot be seen).
  */
 export const readAll = async <T extends Record<string, unknown>>(
