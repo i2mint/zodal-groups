@@ -183,9 +183,35 @@ describe('one store that cannot be read', () => {
     expect((await tc.deleteItem('b')).ok).toBe(true);
   });
 
-  it('a malformed inverse is a rejection, not a throw', async () => {
+  it('a failed load leaves no space on its old view, whatever their order', async () => {
+    let down = false;
+    const inner = createMemoryGroupStore();
+    const good = createMemoryGroupStore();
+    const { provider } = flakyProvider(items());
+    const tc = defineTaggedCollection<Item>({ provider, spaces: { bad: { edges: unreadable(inner, () => down) }, good: { edges: good } }, retryDelayMs: 0 });
+    await tc.load();
+    await good.apply({ added: [makeEdge(nodeId('x'), nodeId('a'))] }); // another writer
+    down = true;
+    await expect(tc.load()).rejects.toThrow('share gone');
+    expect(await tc.extent('x', { space: 'good' })).toEqual(['a']);
+    // A space named with nothing to put in it is not used.
+    expect((await tc.create({ id: 'n', title: 'N' }, { groups: { good: ['x'], bad: [] } })).ok).toBe(true);
+  });
+
+  it('wrong arguments are a rejection, not a throw', async () => {
     const tc = defineTaggedCollection<Item>({ provider: flakyProvider(items()).provider });
     await expect(tc.revert({} as never)).rejects.toThrow('expected a CollectionInverse');
+    await expect((tc.bulkTag as any)(['a'])).rejects.toThrow();
+    await expect((tc.moveInGroup as any)('a', 'x')).rejects.toThrow();
+  });
+
+  it('undoing a create refuses a space it does not know, before it writes', async () => {
+    const { provider } = flakyProvider(items());
+    const old = defineTaggedCollection<Item>({ provider, spaces: { old: { edges: createMemoryGroupStore() } } });
+    const { inverse } = await old.create({ id: 'n', title: 'N' }, { groups: { old: ['x'] } });
+    const renamed = defineTaggedCollection<Item>({ provider, spaces: { now: { edges: createMemoryGroupStore() } } });
+    await expect(renamed.revert(JSON.parse(JSON.stringify(inverse)))).rejects.toThrow("Unknown space 'old'");
+    expect(await provider.getOne('n')).toMatchObject({ title: 'N' });
   });
 
   it('after a refusal that is no conflict, the store\'s reason is kept', async () => {
@@ -215,7 +241,7 @@ describe('a compensation in a space that is stale', () => {
       if (!out.ok || first.applies > 1) return out;
       const { space: _space, ...rest } = out.value;
       failRead = true;
-      await inner.apply({ added: [makeEdge(nodeId('other'), nodeId('c'))] }); // another writer, right after
+      await inner.apply({ added: [makeEdge(nodeId('x'), nodeId('c'))] }); // another writer, right after, in the group just made
       return { ok: true, value: { ...rest, revision: rest.revision + 1 } } as typeof out;
     };
     const second = interceptStore(createMemoryGroupStore(), () => Promise.reject(new Error('EACCES')));
@@ -224,7 +250,7 @@ describe('a compensation in a space that is stale', () => {
     const r = await tc.create({ id: 'n', title: 'N' }, { groups: { one: ['x'], two: ['y'] } });
     expect(r.failed).toMatchObject([{ id: 'n', code: 'storeWrite' }]);
     expect(r.failed[0]!.inconsistent).toBeUndefined();
-    expect(await edgeIds(inner)).toEqual(['other>c']);
+    expect(await edgeIds(inner)).toEqual(['x>c']);
   });
 });
 

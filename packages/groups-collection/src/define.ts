@@ -124,6 +124,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     for (const rt of embedded) deriveEmbedded(rt, configs[rt.name]!, records, idField);
   };
   const loadNow = async (): Promise<void> => {
+    for (const rt of runtimes.values()) rt.stale = true; // also those after one that cannot be read
     await loadEmbedded();
     for (const rt of runtimes.values()) if (rt.mode === 'store') await loadStore(rt);
     loaded = true;
@@ -147,9 +148,12 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
   /** Run an operation on these spaces (by name): load, plan (or refuse outright), execute, notify. */
   const run = (operation: string, spaces: readonly (string | undefined)[], makePlan: () => Plan<T> | OperationResult<T>): Promise<OperationResult<T>> =>
     serialize(async () => {
-      await ensureLoaded(spaces.map(runtime));
+      const used = spaces.map((name) => runtime(name));
+      await ensureLoaded(used);
       const planned = makePlan();
       if ('ok' in planned) return planned;
+      const unread = planned.spaces.find((rt) => !used.includes(rt));
+      if (unread) throw new Error(`${operation}: space '${unread.name}' was not read first (a bug in this package).`);
       const { result, changed } = await execute(ctx, planned);
       if (changed) listeners.emit({ operation, result });
       return result;
@@ -377,7 +381,8 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
       const groups: Record<string, readonly string[]> = Array.isArray(opts.groups)
         ? { [defaultSpace]: opts.groups as readonly string[] }
         : { ...((opts.groups as Record<string, readonly string[]> | undefined) ?? {}) };
-      return run('create', [...embedded.map((rt) => rt.name), ...Object.keys(groups)], () => {
+      const used = Object.keys(groups).filter((name) => groups[name]?.length);
+      return run('create', [...embedded.map((rt) => rt.name), ...used], () => {
         const data: Record<string, unknown> = { ...item };
         for (const [name, gs] of Object.entries(groups)) {
           const rt = runtime(name);
@@ -435,7 +440,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     bulkTag(ids, change) {
-      return run('bulkTag', [change.space], () => {
+      return run('bulkTag', [change?.space], () => {
         const rt = runtime(change.space);
         const kind = checkKind(rt, change.kind);
         const add = [...new Set((change.add ?? []).map((g) => canonical(rt, g)))];
@@ -693,7 +698,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     moveInGroup(id, alias, opts) {
-      return run('moveInGroup', [opts.space], () => {
+      return run('moveInGroup', [opts?.space], () => {
         const rt = runtime(opts.space);
         const group = canonical(rt, alias);
         const position: Position = opts.before !== undefined ? { before: opts.before } : { after: opts.after! };
@@ -761,12 +766,12 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     if (!inverse || !Array.isArray(inverse.items) || typeof inverse.shared !== 'object') {
       throw new Error('revert: expected a CollectionInverse ({ items, shared, expect }) returned by an operation.');
     }
-    if (inverse.items.some((i) => i.record?.op === 'delete')) return names;
-    return [...new Set([...Object.keys(inverse.shared), ...inverse.items.flatMap((i) => Object.keys(i.edges))])];
+    const undoesCreate = inverse.items.some((i) => i.record?.op === 'delete');
+    return [...new Set([...Object.keys(inverse.shared), ...inverse.items.flatMap((i) => Object.keys(i.edges)), ...(undoesCreate ? names : [])])];
   }
 
   function revertPlan(inverse: CollectionInverse<T>): Plan<T> {
-    const spaces = spacesOf(inverse).map(runtime);
+    const spaces = spacesOf(inverse).map((name) => runtime(name));
     const ownerIds = new Set(inverse.items.map((i) => i.id));
     const records = new Map(inverse.items.flatMap((i) => (i.record ? [[i.id, i.record] as const] : [])));
     const sharedNode = Object.values(inverse.shared).flatMap((d) => [...(d.upsertNodes ?? []), ...(d.addedNodes ?? []), ...(d.removedNodes ?? [])])[0];
