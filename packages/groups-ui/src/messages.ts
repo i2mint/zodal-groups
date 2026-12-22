@@ -487,6 +487,7 @@ export const TAGGING_MESSAGES: TaggingMessages = {
   failureReasons: Object.freeze({
     notFound: 'it no longer exists',
     exists: 'it already exists',
+    recordRead: 'its record could not be read',
     recordWrite: 'its record could not be saved',
     storeWrite: 'its groups could not be saved',
     conflict: 'it was changed elsewhere at the same time',

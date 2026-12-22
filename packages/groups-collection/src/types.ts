@@ -109,6 +109,8 @@ export type FailureCode =
   | 'violation'
   /** `create`: a record with this id already exists. */
   | 'exists'
+  /** Whether there is such a record could not be read (offline, forbidden); nothing was written. */
+  | 'recordRead'
   /** The record write failed (the provider rejected). Nothing of this item stayed applied. */
   | 'recordWrite'
   /** The `GroupStore` write failed with an I/O error. */

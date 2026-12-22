@@ -35,6 +35,7 @@ import {
 import type { FilterExpression } from '@zodal/core';
 import type { DataProvider } from '@zodal/store';
 import { createCommands, operations } from './commands.js';
+import { readAll } from './records.js';
 import { canPushFilter, filterProblem, localFilter } from './rule.js';
 import { combine, concatDeltas, partition } from './delta.js';
 import { emptyInverse, execute, PENDING_ID, type EngineContext, type Plan, type Unit } from './engine.js';
@@ -101,7 +102,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
   const maxRetries = options.maxRetries ?? 3;
   const pageSize = options.loadPageSize ?? 1000;
   const recordIds = new Set<string>();
-  const ctx: EngineContext<T> = { provider, idField, recordIds, maxRetries, retryDelayMs: options.retryDelayMs ?? 5 };
+  const ctx: EngineContext<T> = { provider, idField, pageSize, recordIds, maxRetries, retryDelayMs: options.retryDelayMs ?? 5 };
   const listeners = createListenerSet<CollectionChange<T>>(options.onListenerError);
 
   // ── lifecycle ─────────────────────────────────────────────────────────────
@@ -825,38 +826,6 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
 
   const commands = createCommands(tc, { namespace: options.commandNamespace ?? 'groups' });
   return tc;
-}
-
-/**
- * Read every record (#60). Pages are only stable under a sort, so a provider that can sort on the id
- * field (`serverSort`) is paged sorted by id. One that cannot, but paginates server-side
- * (`serverPagination`), is paged in its natural order (#67): one unpaged read of a large remote table
- * may be too heavy, or refused, and such a server's own order is what its pages are built on. Any
- * other is read in one unpaged call; if that comes back capped (fewer rows than `total`), it is paged
- * after all. Unsorted pages are de-duplicated by id: the best an unsortable provider allows (a repeat
- * is dropped; a skip cannot be seen).
- */
-async function readAll<T extends Record<string, unknown>>(
-  provider: DataProvider<T>,
-  { pageSize, idField, filter }: { pageSize: number; idField: string; filter?: FilterExpression },
-): Promise<T[]> {
-  const base = filter ? { filter } : {};
-  const caps = provider.getCapabilities?.();
-  const sortable = caps?.serverSort === true || (Array.isArray(caps?.serverSort) && caps.serverSort.includes(idField));
-  let size = pageSize;
-  if (!sortable && caps?.serverPagination !== true) {
-    const all = await provider.getList(base);
-    if (!all.data.length || all.data.length >= all.total) return all.data;
-    // Capped: page no larger than the cap, or every page would come back short and end the loop.
-    size = Math.min(pageSize, all.data.length);
-  }
-  const params = sortable ? { ...base, sort: [{ id: idField, desc: false }] } : base;
-  const out = new Map<string, T>();
-  for (let page = 1; ; page++) {
-    const { data, total } = await provider.getList({ ...params, pagination: { page, pageSize: size } });
-    for (const r of data) if (!out.has(String(r[idField]))) out.set(String(r[idField]), r);
-    if (!data.length || data.length < size || page * size >= total) return [...out.values()];
-  }
 }
 
 /** Embedded fields must be distinct, not the id field, and (when a schema is given) declared in it. */
