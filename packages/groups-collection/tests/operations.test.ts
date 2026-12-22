@@ -149,9 +149,17 @@ describe('a record that cannot be read', () => {
     });
 
     it('a page refused while the count says there is more fails `load`: it never gives a part as the whole', async () => {
-      for (const status of [404, 416, 503]) {
+      for (const status of [400, 404, 503]) {
         const { tc } = over((page, size) => (page > 1 ? refusal(status) : { data: slice(rowsTo(250), page, size), total: 250 }));
         await expect(tc.load(), String(status)).rejects.toThrow(String(status));
+      }
+    });
+
+    it('a page the server says is past the end is the end, when the count was an estimate too', async () => {
+      for (const past of [{ status: 416 }, { code: 'PGRST103' }]) {
+        const { tc, read } = over((page, size) => (page > 2 ? Promise.reject(Object.assign(new Error('range'), past)) : { data: slice(rowsTo(200), page, size), total: 250 }));
+        await tc.load();
+        expect(read()).toBe(200);
       }
     });
 
@@ -162,6 +170,14 @@ describe('a record that cannot be read', () => {
       const refusing = over((page, size) => (page > 2 ? refusal(404) : { data: slice(rowsTo(200), page, size) }));
       await refusing.tc.load();
       expect(refusing.read()).toBe(200);
+      const few = over((page, size) => (page > 1 ? refusal(400) : { data: slice(rowsTo(5), page, size) }));
+      await few.tc.load();
+      expect(few.read()).toBe(5);
+      const capped = over((page, size) => ({ data: slice(rowsTo(250), page, Math.min(size, 50)) }));
+      await capped.tc.load();
+      expect(capped.read()).toBe(250);
+      const empty = over(() => ({ data: [] }));
+      expect((await empty.tc.create({ id: 'first', title: 'F' } as Item)).failed).toEqual([]);
     });
 
     it('a page with nothing new now and then is not the end', async () => {
@@ -171,10 +187,19 @@ describe('a record that cannot be read', () => {
       expect(read()).toBe(300);
     });
 
-    it('the page after the last may be refused in any way: an id that is not there is free', async () => {
-      for (const status of [400, 404, 416]) {
+    it('the page after the last refused as such: an id that is not there is free', async () => {
+      for (const status of [404, 416]) {
         const { tc } = over((page, size) => (page > 2 ? refusal(status) : { data: slice(rowsTo(200), page, size), total: 200 }));
         expect((await tc.create({ id: 'new', title: 'N' } as Item)).failed, String(status)).toEqual([]);
+      }
+    });
+
+    it('a page that could not be read never makes an id free, also when the count was reached', async () => {
+      const failures = [400, 401, 403, 429, 503].map((status) => ({ status }));
+      for (const failure of [...failures, {}]) {
+        // 250 records, a count that stops at 200, and the page behind it does not come.
+        const { tc } = over((page, size) => (page > 2 ? Promise.reject(Object.assign(new Error('fetch failed'), failure)) : { data: slice(rowsTo(250), page, size), total: 200 }));
+        expect((await tc.create({ id: 'r220', title: 'again' } as Item)).failed, JSON.stringify(failure)).toMatchObject([{ id: 'r220', code: 'recordRead' }]);
       }
     });
   });
