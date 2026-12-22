@@ -13,20 +13,26 @@ import { canPushFilter } from './rule.js';
  * (`serverPagination`), is paged in its natural order (#67): one unpaged read of a large remote table
  * may be too heavy, or refused, and such a server's own order is what its pages are built on. Any
  * other is read in one unpaged call; if that comes back capped (fewer rows than `total`), it is paged
- * after all. Unsorted pages are de-duplicated by id: the best an unsortable provider allows (a repeat
+ * after all. A server may cap its pages below the size asked: the size it gave is then used. Unsorted pages are de-duplicated by id: the best an unsortable provider allows (a repeat
  * is dropped; a skip cannot be seen).
  */
-export async function readAll<T extends Record<string, unknown>>(
+export const readAll = async <T extends Record<string, unknown>>(
+  provider: DataProvider<T>,
+  options: { pageSize: number; idField: string; filter?: FilterExpression },
+): Promise<T[]> => (await readCounted(provider, options)).records;
+
+/** {@link readAll}, and whether it gave as many records as the provider counts. */
+async function readCounted<T extends Record<string, unknown>>(
   provider: DataProvider<T>,
   { pageSize, idField, filter }: { pageSize: number; idField: string; filter?: FilterExpression },
-): Promise<T[]> {
+): Promise<{ records: T[]; complete: boolean }> {
   const base = filter ? { filter } : {};
   const caps = provider.getCapabilities?.();
   const sortable = caps?.serverSort === true || (Array.isArray(caps?.serverSort) && caps.serverSort.includes(idField));
   let size = pageSize;
   if (!sortable && caps?.serverPagination !== true) {
     const all = await provider.getList(base);
-    if (!all.data.length || all.data.length >= all.total) return all.data;
+    if (!all.data.length || all.data.length >= all.total) return { records: all.data, complete: all.data.length >= all.total };
     // Capped: page no larger than the cap, or every page would come back short and end the loop.
     size = Math.min(pageSize, all.data.length);
   }
@@ -34,8 +40,9 @@ export async function readAll<T extends Record<string, unknown>>(
   const out = new Map<string, T>();
   for (let page = 1; ; page++) {
     const { data, total } = await provider.getList({ ...params, pagination: { page, pageSize: size } });
+    if (page === 1 && data.length && data.length < size && data.length < total) size = data.length;
     for (const r of data) if (!out.has(String(r[idField]))) out.set(String(r[idField]), r);
-    if (!data.length || data.length < size || page * size >= total) return [...out.values()];
+    if (!data.length || data.length < size || page * size >= total) return { records: [...out.values()], complete: out.size >= total };
   }
 }
 
@@ -46,7 +53,8 @@ export type RecordRead<T> = { record: T } | { missing: true } | { error: unknown
  * Read one record. A `getOne` rejected with `NotFound` (`@zodal/store` 0.3) says missing. Any other
  * rejection is ambiguous (an older provider's missing item, or a failed read), so the records are
  * listed: by id where the provider filters, else all of them. "Missing" is said only on evidence: a
- * filter that is refused, or answered with other records, proves nothing.
+ * filter that is refused, or answered with other records, proves nothing, nor does a list with fewer
+ * records than it counts.
  */
 export async function readRecord<T extends Record<string, unknown>>(
   { provider, idField, pageSize }: { provider: DataProvider<T>; idField: string; pageSize: number },
@@ -59,20 +67,24 @@ export async function readRecord<T extends Record<string, unknown>>(
     const hitIn = (records: readonly T[]) => records.find((r) => String(r[idField]) === id);
     // Ids are strings here; the records' own may be numbers, which a filter tells apart.
     const byId: FilterExpression =
-      String(Number(id)) === id ? { field: idField, operator: 'in', value: [id, Number(id)] } : { field: idField, operator: 'eq', value: id };
+      String(Number(id)) === id
+        ? { or: [id, Number(id)].map((value) => ({ field: idField, operator: 'eq' as const, value })) }
+        : { field: idField, operator: 'eq', value: id };
     if (canPushFilter(provider, byId)) {
       try {
-        const { data } = await provider.getList({ filter: byId, pagination: { page: 1, pageSize: 1 } });
+        const { data, total } = await provider.getList({ filter: byId, pagination: { page: 1, pageSize: 1 } });
         const hit = hitIn(data);
         if (hit) return { record: hit };
-        if (!data.length) return { missing: true };
+        if (!data.length && total === 0) return { missing: true };
       } catch {
         // refused, or the store cannot be reached: the next read says which
       }
     }
     try {
-      const hit = hitIn(await readAll(provider, { pageSize, idField }));
-      return hit ? { record: hit } : { missing: true };
+      const { records, complete } = await readCounted(provider, { pageSize, idField });
+      const hit = hitIn(records);
+      if (hit) return { record: hit };
+      return complete ? { missing: true } : { error };
     } catch {
       return { error };
     }
