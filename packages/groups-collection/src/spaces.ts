@@ -321,9 +321,8 @@ export async function commit(rt: SpaceRuntime, delta: EdgeDelta): Promise<Commit
       try {
         rt.current = await rt.store!.load();
       } catch {
-        // The write landed, so this is no failure of it: keep the nearest view we have, and read the
-        // store before the next operation. Until then its revision is not the store's, so a write
-        // built on it (a compensation) is refused as a conflict, never applied blindly.
+        // The write landed, so this is no failure of it: keep the nearest view we have. It is `stale`:
+        // the store is read before anything else is written to it.
         if (local.ok) rt.current = local.value;
         rt.stale = true;
       }

@@ -259,17 +259,15 @@ export async function execute<T extends Record<string, unknown>>(
 
   /** Apply a fixed delta to a store space, re-validating it on a fresh state after a conflict. */
   const applyFixed = async (rt: SpaceRuntime, delta: EdgeDelta): Promise<boolean> => {
+    /** Whether the delta still applies to what the store holds now. An unreadable store: reported as not restored, and the rest of the compensation goes on. */
+    const fits = () => loadStore(rt).then(() => applyDelta(rt.current, delta).ok, () => false);
+    if (rt.stale && !(await fits())) return false;
     for (let attempt = 0; ; attempt++) {
       const out = await commit(rt, delta);
       if (out.kind === 'ok') return true;
       if (out.kind === 'io' || out.kind === 'unknown' || attempt >= ctx.maxRetries) return false;
       await backoff(ctx.retryDelayMs, attempt);
-      try {
-        await loadStore(rt);
-      } catch {
-        return false; // reported as not restored, and the rest of the compensation goes on
-      }
-      if (!applyDelta(rt.current, delta).ok) return false;
+      if (!(await fits())) return false;
     }
   };
 
@@ -496,9 +494,11 @@ export async function execute<T extends Record<string, unknown>>(
       try {
         await loadStore(rt);
       } catch (e) {
+        const refusal = out.kind === 'conflict' ? 'another writer changed the store' : `the store refused the write (${violationFailure(out.violations).reason})`;
         await abandonAll({
           code: 'storeWrite',
-          reason: `Space '${rt.name}': another writer changed the store, and reading it again to retry failed: ${message(e)}`,
+          reason: `Space '${rt.name}': ${refusal}, and reading it again to retry failed: ${message(e)}`,
+          violations: out.violations,
         });
         break;
       }
@@ -524,6 +524,9 @@ export async function execute<T extends Record<string, unknown>>(
     const out = await commit(rt, delta);
     if (out.kind === 'ok') applied.push({ rt, delta, inverse: out.inverse, before: out.before, owners: new Set(ids()), compensated: new Set() });
   }
+
+  // What a record holds after an outcome that could not be told is not in the embedded caches.
+  if (failed.some((f) => f.inconsistent)) for (const rt of plan.spaces) if (rt.mode === 'embedded') rt.stale = true;
 
   // 6. the inverse, split per item ──────────────────────────────────────────
   const finalIds = new Set(ids());

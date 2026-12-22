@@ -115,19 +115,27 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     return run;
   };
 
+  const embedded = [...runtimes.values()].filter((rt) => rt.mode === 'embedded');
+  const loadEmbedded = async (): Promise<void> => {
+    if (!embedded.length) return;
+    const records = await readAll(provider, { pageSize, idField });
+    recordIds.clear();
+    for (const r of records) recordIds.add(String(r[idField]));
+    for (const rt of embedded) deriveEmbedded(rt, configs[rt.name]!, records, idField);
+  };
   const loadNow = async (): Promise<void> => {
-    const embedded = [...runtimes.values()].filter((rt) => rt.mode === 'embedded');
-    if (embedded.length) {
-      const records = await readAll(provider, { pageSize, idField });
-      recordIds.clear();
-      for (const r of records) recordIds.add(String(r[idField]));
-      for (const rt of embedded) deriveEmbedded(rt, configs[rt.name]!, records, idField);
-    }
+    await loadEmbedded();
     for (const rt of runtimes.values()) if (rt.mode === 'store') await loadStore(rt);
     loaded = true;
   };
-  const ensureLoaded = async (): Promise<void> => {
-    if (!loaded || [...runtimes.values()].some((rt) => rt.stale)) await loadNow();
+  /**
+   * Everything is loaded once. After that, read again what is stale among the spaces `used`: one
+   * that cannot be read stops only the operations that need it.
+   */
+  const ensureLoaded = async (used: readonly SpaceRuntime[]): Promise<void> => {
+    if (!loaded) return loadNow();
+    if (used.some((rt) => rt.mode === 'embedded' && rt.stale)) await loadEmbedded();
+    for (const rt of used) if (rt.mode === 'store' && rt.stale) await loadStore(rt);
   };
 
   const runtime = (name: string | undefined): SpaceRuntime => {
@@ -136,10 +144,10 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     return rt;
   };
 
-  /** Run an operation: load, plan (or refuse outright), execute, notify. */
-  const run = (operation: string, makePlan: () => Plan<T> | OperationResult<T>): Promise<OperationResult<T>> =>
+  /** Run an operation on these spaces (by name): load, plan (or refuse outright), execute, notify. */
+  const run = (operation: string, spaces: readonly (string | undefined)[], makePlan: () => Plan<T> | OperationResult<T>): Promise<OperationResult<T>> =>
     serialize(async () => {
-      await ensureLoaded();
+      await ensureLoaded(spaces.map(runtime));
       const planned = makePlan();
       if ('ok' in planned) return planned;
       const { result, changed } = await execute(ctx, planned);
@@ -366,10 +374,10 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     create(item, opts = {}) {
-      return run('create', () => {
-        const groups: Record<string, readonly string[]> = Array.isArray(opts.groups)
-          ? { [defaultSpace]: opts.groups as readonly string[] }
-          : { ...((opts.groups as Record<string, readonly string[]> | undefined) ?? {}) };
+      const groups: Record<string, readonly string[]> = Array.isArray(opts.groups)
+        ? { [defaultSpace]: opts.groups as readonly string[] }
+        : { ...((opts.groups as Record<string, readonly string[]> | undefined) ?? {}) };
+      return run('create', [...embedded.map((rt) => rt.name), ...Object.keys(groups)], () => {
         const data: Record<string, unknown> = { ...item };
         for (const [name, gs] of Object.entries(groups)) {
           const rt = runtime(name);
@@ -387,7 +395,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
             const itemId = ids[0]!;
             if (rt.mode === 'store') {
               const names = new Set((groups[rt.name] ?? []).map((g) => resolveAlias(space, nodeId(g)) as string));
-              return { added: [...names].flatMap((g) => tagDelta(rt, space, [itemId], g, 'contains').added ?? []) };
+              return concatDeltas([...names].map((g) => tagDelta(rt, space, [itemId], g, 'contains')));
             }
             return {
               ...(space.nodes.has(nodeId(itemId)) ? {} : { addedNodes: [{ id: nodeId(itemId) }] }),
@@ -399,7 +407,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     tag(ids, alias, opts = {}) {
-      return run('tag', () => {
+      return run('tag', [opts.space], () => {
         const rt = runtime(opts.space);
         const group = canonical(rt, alias);
         const kind = checkKind(rt, opts.kind);
@@ -419,15 +427,15 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     untag(ids, group, opts = {}) {
-      return run('untag', () => untagPlan('untag', ids, group, opts.space));
+      return run('untag', [opts.space], () => untagPlan('untag', ids, group, opts.space));
     },
 
     removeFromGroup(id, group, opts = {}) {
-      return run('removeFromGroup', () => untagPlan('removeFromGroup', [id], group, opts.space));
+      return run('removeFromGroup', [opts.space], () => untagPlan('removeFromGroup', [id], group, opts.space));
     },
 
     bulkTag(ids, change) {
-      return run('bulkTag', () => {
+      return run('bulkTag', [change.space], () => {
         const rt = runtime(change.space);
         const kind = checkKind(rt, change.kind);
         const add = [...new Set((change.add ?? []).map((g) => canonical(rt, g)))];
@@ -469,7 +477,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     deleteItem(id) {
-      return run('deleteItem', () => ({
+      return run('deleteItem', names, () => ({
         operation: 'deleteItem',
         units: [{ id: String(id), record: { op: 'delete' } }],
         spaces: [...runtimes.values()],
@@ -478,7 +486,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     mergeItems(from, into, opts = {}) {
-      return run('mergeItems', () => {
+      return run('mergeItems', names, () => {
         if (String(from) === String(into)) throw new Error(`mergeItems: cannot merge '${from}' into itself.`);
         const [f, survivor] = [String(from), String(into)];
         // The spaces whose memberships are carried over; `from` leaves every space regardless.
@@ -517,7 +525,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     deleteGroup(group, opts = {}) {
-      return run('deleteGroup', () => {
+      return run('deleteGroup', [opts.space], () => {
         const rt = runtime(opts.space);
         const g = nodeId(group);
         if (!rt.current.nodes.has(g)) return refuse(group, 'notFound', `No group '${group}' in space '${rt.name}'.`);
@@ -535,7 +543,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     mergeGroups(from, alias, opts = {}) {
-      return run('mergeGroups', () => {
+      return run('mergeGroups', [opts.space], () => {
         const rt = runtime(opts.space);
         const into = canonical(rt, alias);
         if (from === into) throw new Error(`mergeGroups: cannot merge '${from}' into itself.`);
@@ -555,7 +563,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     renameGroup(group, name, opts = {}) {
-      return run('renameGroup', () => {
+      return run('renameGroup', [opts.space], () => {
         const rt = runtime(opts.space);
         const by = opts.by ?? (rt.mode === 'embedded' ? 'id' : 'label');
         const g = nodeId(group);
@@ -605,7 +613,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     setRule(group, rule, opts: SetRuleOptions = {}) {
-      return run('setRule', () => {
+      return run('setRule', [opts.space], () => {
         const rt = runtime(opts.space);
         if (rt.mode === 'embedded') {
           throw new Error(`setRule: space '${rt.name}' stores group ids in the '${rt.field}' field, so a rule cannot be persisted; declare it on a vocabulary node, or use a GroupStore space.`);
@@ -636,7 +644,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     exclude(ids, alias, opts = {}) {
-      return run('exclude', () => {
+      return run('exclude', [opts.space], () => {
         const rt = runtime(opts.space);
         checkKind(rt, EXCLUDES);
         return {
@@ -654,7 +662,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     unexclude(ids, alias, opts = {}) {
-      return run('unexclude', () => {
+      return run('unexclude', [opts.space], () => {
         const rt = runtime(opts.space);
         checkKind(rt, EXCLUDES);
         return {
@@ -671,8 +679,9 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
 
     extent(group, opts = {}) {
       return serialize(async () => {
-        await ensureLoaded();
-        const space = runtime(opts.space).current;
+        const rt = runtime(opts.space);
+        await ensureLoaded([rt]);
+        const space = rt.current;
         const g = resolveAlias(space, nodeId(group));
         const rule = space.nodes.get(g)?.rule as FilterExpression | undefined;
         const problem = rule === undefined ? undefined : filterProblem(rule);
@@ -684,7 +693,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     },
 
     moveInGroup(id, alias, opts) {
-      return run('moveInGroup', () => {
+      return run('moveInGroup', [opts.space], () => {
         const rt = runtime(opts.space);
         const group = canonical(rt, alias);
         const position: Position = opts.before !== undefined ? { before: opts.before } : { after: opts.after! };
@@ -715,8 +724,8 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
       });
     },
 
-    revert(inverse) {
-      return run('revert', () => revertPlan(inverse));
+    async revert(inverse) {
+      return run('revert', spacesOf(inverse), () => revertPlan(inverse));
     },
 
     subscribe: (listener) => listeners.add(listener),
@@ -747,13 +756,17 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     };
   }
 
-  function revertPlan(inverse: CollectionInverse<T>): Plan<T> {
+  /** The spaces a revert touches; undoing a create deletes the record, which leaves every space. */
+  function spacesOf(inverse: CollectionInverse<T>): string[] {
     if (!inverse || !Array.isArray(inverse.items) || typeof inverse.shared !== 'object') {
       throw new Error('revert: expected a CollectionInverse ({ items, shared, expect }) returned by an operation.');
     }
-    const spaceNames = new Set<string>([...Object.keys(inverse.shared), ...inverse.items.flatMap((i) => Object.keys(i.edges))]);
-    if (inverse.items.some((i) => i.record?.op === 'delete')) for (const name of names) spaceNames.add(name);
-    const spaces = [...spaceNames].map((n) => runtime(n));
+    if (inverse.items.some((i) => i.record?.op === 'delete')) return names;
+    return [...new Set([...Object.keys(inverse.shared), ...inverse.items.flatMap((i) => Object.keys(i.edges))])];
+  }
+
+  function revertPlan(inverse: CollectionInverse<T>): Plan<T> {
+    const spaces = spacesOf(inverse).map(runtime);
     const ownerIds = new Set(inverse.items.map((i) => i.id));
     const records = new Map(inverse.items.flatMap((i) => (i.record ? [[i.id, i.record] as const] : [])));
     const sharedNode = Object.values(inverse.shared).flatMap((d) => [...(d.upsertNodes ?? []), ...(d.addedNodes ?? []), ...(d.removedNodes ?? [])])[0];
