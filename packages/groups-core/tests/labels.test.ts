@@ -603,7 +603,40 @@ describe('a scheme that changes over data (#88)', () => {
     }
   });
 
-  it('such a label stays in its slot while the slot it moves to is refused', async () => {
+  it('such a label is not lost when its new slot is refused and its own labels move away', async () => {
+    const { store, binding } = bound({ families: [{ id: 'work', labels: [{ id: 'x' }] }, { id: 'home', slot: 's' }] });
+    await binding.save('m', ['work', 'home']);
+    await store.apply({ upsertNodes: [{ id: nodeId('work'), payload: 'red' }] });
+    const later = createLabelBinding({ scheme: { families: [{ id: 'work', slot: 's' }, { id: 'home', slot: 's', labels: [{ id: 'x' }] }] }, store });
+    for (let i = 0; i < 2; i++) {
+      expect((await later.installScheme()).map((v) => [v.code, v.node])).toEqual([['maxPerFamily', 'm']]);
+      expect((await later.labelsOf('m')).sort()).toEqual(['home', 'work']);
+    }
+    await later.save('m', ['work']);
+    expect(await later.installScheme()).toEqual([]);
+    expect(edges(await store.load())).toEqual(expect.arrayContaining(['slot:s>work', 'home>x']));
+  });
+
+  it('keeping one such label takes nothing else back', async () => {
+    const { store, binding } = bound({ families: [{ id: 'old', slot: 's' }, { id: 'home', slot: 's' }], marks: [{ id: 'star' }] });
+    await binding.save('m', ['star', 'old']);
+    await store.apply({ upsertNodes: ['labels:free', 'star'].map((id) => ({ id: nodeId(id), payload: 'red' })) });
+    const later = createLabelBinding({ scheme: { families: [{ id: 'star' }, { id: 'home', slot: 's' }] }, store });
+    await later.save('m', ['star', 'old', 'home']); // `old` has left the slot
+    expect((await later.labelsOf('m')).sort()).toEqual(['home', 'old', 'star']);
+  });
+
+  it('such a label that somebody else filed does not make the scheme impossible to store', async () => {
+    const { store, binding } = bound({ families: [{ id: 'work', labels: [{ id: 'x' }] }, { id: 'home' }] });
+    await binding.save('m', ['work']);
+    await store.apply({ upsertNodes: [{ id: nodeId('work'), payload: 'red' }], added: [{ id: 'theirs' as never, parent: nodeId('elsewhere'), child: nodeId('work'), kind: 'contains' as never }] });
+    const later = createLabelBinding({ scheme: { families: [{ id: 'home', labels: [{ id: 'x' }] }] }, store });
+    expect(await later.installScheme()).toEqual([]);
+    await later.save('n', ['x']);
+    expect(await later.labelsOf('n')).toEqual(['x']);
+  });
+
+  it('such a label survives while the slot it moves to is refused', async () => {
     const at = (slot: string) => ({ families: [{ id: 'archive', slot }, { id: 'home', slot: 'u' }] });
     const { store, binding } = bound(at('t'));
     await binding.save('m', ['archive', 'home']);

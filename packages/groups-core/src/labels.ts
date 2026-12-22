@@ -91,8 +91,9 @@ export interface LabelLayout {
  * The payload key that marks a node as a label. A label whose `payload` was replaced wholesale (to
  * add a colour, say) is still known by the edges this module made to or from it, and gets the mark
  * back with the next save. A payload that is a text, a number or a list has no room for it: such a
- * label is known by its edges alone, and one the scheme drops goes under the free root. Only a family
- * with no slot and no labels has no such edge: merge into its payload instead.
+ * label is known by its edges alone, and one the scheme drops goes under the free root (not
+ * one with members that somebody filed under a group of their own: keep the payload an object there).
+ * Only a family with no slot and no labels has no such edge: merge into its payload instead.
  */
 export const LABEL_MARK = 'zodalLabel';
 
@@ -286,26 +287,49 @@ export function labelSchemeDelta(space: GroupSpace, scheme: LabelSchemeLike, lay
   for (const slot of [...known].filter(isSlot)) {
     for (const edge of edgesOf(space, nodeId(slot))) if (isOwnEdge(edge) && !wanted.has(edge.child)) removed.push(edge.id);
   }
-  // A node that cannot carry the mark is told by its edges alone: the last of them is not taken away,
-  // but moved to the free root.
-  const gone = new Set(removed);
-  for (const id of known) {
-    const node = space.nodes.get(nodeId(id));
-    if (!node || isMarked(node) || canBeMarked(node)) continue;
-    const own = [...edgesInto(space, node.id), ...edgesOf(space, node.id)].filter(isOwnEdge);
-    if (!own.length || own.some((e) => !gone.has(e.id)) || added.some((e) => e.parent === node.id || e.child === node.id)) continue;
-    const underFree = own.find((e) => e.parent === L.free);
-    if (underFree) removed.splice(removed.indexOf(underFree.id), 1);
-    else {
-      needNode({ id: L.free, label: 'Labels', payload: markedPayload() });
-      added.push(labelEdge(L.free, node.id));
-    }
-  }
-  return {
+  return keepKnown(space, known, L, {
     ...(addedNodes.size ? { addedNodes: [...addedNodes.values()] } : {}),
     ...(upsertNodes.length ? { upsertNodes } : {}),
     ...(added.length ? { added } : {}),
     ...(removed.length ? { removed } : {}),
+  });
+}
+
+/**
+ * The delta, without losing a label that cannot carry the mark: its edges alone tell it is one, so if
+ * the delta would take the last of them away, it goes under the free root (or stays there).
+ */
+function keepKnown(space: GroupSpace, known: ReadonlySet<string>, L: Layout, delta: EdgeDelta): EdgeDelta {
+  const gone = new Set(delta.removed);
+  if (!gone.size) return delta;
+  const orphans: NodeId[] = [];
+  for (const id of known) {
+    const node = space.nodes.get(nodeId(id));
+    if (!node || isMarked(node) || canBeMarked(node)) continue;
+    const into = edgesInto(space, node.id);
+    const own = [...into, ...edgesOf(space, node.id)].filter(isOwnEdge);
+    if (own.some((e) => !gone.has(e.id)) || delta.added?.some((e) => e.parent === node.id || e.child === node.id)) continue;
+    const underFree = own.find((e) => e.parent === L.free);
+    if (underFree) gone.delete(underFree.id);
+    // Where a group has one parent, one that somebody else filed cannot have the free root as well:
+    // it can only while it has no members (it is no group then).
+    else if (
+      space.profile.maxParentsPerGroup !== 1 ||
+      into.every((e) => isOwnEdge(e) || !isMembershipKind(space.profile, e.kind)) ||
+      edgesOf(space, node.id).every((e) => gone.has(e.id) || !isMembershipKind(space.profile, e.kind))
+    ) {
+      orphans.push(node.id);
+    }
+  }
+  const { removed: _, addedNodes = [], added = [], ...rest } = delta;
+  const needsRoot = orphans.length > 0 && !space.nodes.has(L.free) && !addedNodes.some((n) => n.id === L.free);
+  const nodes = needsRoot ? [...addedNodes, { id: L.free, label: 'Labels', payload: markedPayload() }] : addedNodes;
+  const edges = [...added, ...orphans.map((id) => labelEdge(L.free, id))];
+  return {
+    ...rest,
+    ...(nodes.length ? { addedNodes: nodes } : {}),
+    ...(edges.length ? { added: edges } : {}),
+    ...(gone.size ? { removed: [...gone] } : {}),
   };
 }
 
@@ -335,13 +359,11 @@ export function labelSchemePlan(space: GroupSpace, scheme: LabelSchemeLike, layo
   const whole = labelSchemeDelta(space, scheme, layout);
   if (!canApply(space, whole).length) return { delta: whole, conflicts: [] };
   const { added = [], removed = [], ...nodes } = whole;
-  const { slotPrefix, free } = layoutOf(layout);
+  const L = layoutOf(layout);
+  const { slotPrefix, free } = L;
+  const known = labelNodesOf(space);
   const isSlotEdge = (e: Edge) => e.parent.startsWith(slotPrefix) && e.parent !== free;
-  const hasMark = (id: NodeId) => {
-    const node = space.nodes.get(id);
-    return !node || isMarked(node) || canBeMarked(node);
-  };
-  const moved = new Set(added.filter((e) => !isSlotEdge(e) || !hasMark(e.child)).map((e) => e.child));
+  const moved = new Set(added.filter((e) => !isSlotEdge(e)).map((e) => e.child));
   /** The part with these edges: a label whose new place is refused keeps the one it has. */
   const partWith = (edges: readonly Edge[]): EdgeDelta => {
     const placed = new Set(edges.map((e) => e.child));
@@ -349,7 +371,7 @@ export function labelSchemePlan(space: GroupSpace, scheme: LabelSchemeLike, layo
       const { child } = space.edges.get(id)!;
       return !moved.has(child) || placed.has(child);
     });
-    return { ...nodes, ...(edges.length ? { added: edges } : {}), ...(gone.length ? { removed: gone } : {}) };
+    return keepKnown(space, known, L, { ...nodes, ...(edges.length ? { added: edges } : {}), ...(gone.length ? { removed: gone } : {}) });
   };
   const refusals = (edges: readonly Edge[]) => canApply(space, partWith(edges));
   const broken = refusals([]);
