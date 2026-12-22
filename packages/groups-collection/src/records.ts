@@ -25,16 +25,15 @@ export const readAll = async <T extends Record<string, unknown>>(
 
 /**
  * What a rejected page says. `end`: there is nothing there (416, or PostgREST's code for it). `maybe`:
- * servers answer so past the last page, but not only there (a 404 when access is lost, a 400 past a
- * window they do not page beyond). Anything else: the page could not be read.
+ * servers answer so past the last page, but not only there (a 404 when access is lost, a 400 or a 422
+ * past a window they do not page beyond). Anything else, an error without a status too: the page could
+ * not be read.
  */
 const refusalOf = (error: unknown): 'end' | 'maybe' | undefined => {
   const { status, code } = (error ?? {}) as { status?: unknown; code?: unknown };
   if (status === 416 || code === 'PGRST103') return 'end';
-  return status === 404 || status === 400 ? 'maybe' : undefined;
+  return status === 404 || status === 400 || status === 422 ? 'maybe' : undefined;
 };
-/** Are `count` records all there are? With no count from the provider, only an empty list says so. */
-const isAll = (count: number, counted: number | undefined): boolean => count === (counted ?? 0);
 
 /**
  * {@link readAll}, and whether it gave exactly as many records as the provider counts. `toTheEnd`
@@ -50,7 +49,7 @@ async function readCounted<T extends Record<string, unknown>>(
   let size = pageSize;
   if (!sortable && caps?.serverPagination !== true) {
     const all = await provider.getList(base);
-    if (!all.data.length || all.data.length >= all.total) return { records: all.data, complete: isAll(all.data.length, all.total) };
+    if (!all.data.length || all.data.length >= all.total) return { records: all.data, complete: all.data.length === all.total };
     // Capped: page no larger than the cap, or every page would come back short and end the loop.
     size = Math.min(pageSize, all.data.length);
   }
@@ -62,10 +61,13 @@ async function readCounted<T extends Record<string, unknown>>(
     const before = out.size;
     const answer = await provider.getList({ ...params, pagination: { page, pageSize: size } }).catch((error: unknown) => {
       const refusal = page > 1 ? refusalOf(error) : undefined;
-      // Without a count, a doubtful refusal is taken for the end, but never as proof that all was read.
-      if (refusal === 'end' || (refusal === 'maybe' && counted === undefined)) return undefined;
-      // The route itself answers 404 for a page that is not there; the count agrees that it is not.
-      if (toTheEnd && (error as { status?: unknown }).status === 404 && out.size === counted) return undefined;
+      if (refusal === 'end') return undefined;
+      const notFound = (error as { status?: unknown } | null)?.status === 404;
+      // All that is counted is here. Where the count is not trusted, the server must say so too.
+      if (page > 1 && out.size === counted && (!toTheEnd || notFound)) return undefined;
+      // Without a count: a 404, or a refusal right after a short first page. After full pages it may be
+      // the server's window, with more behind it. Never proof that all was read: `complete` stays false.
+      if (refusal === 'maybe' && counted === undefined && (notFound || (page === 2 && size < pageSize))) return undefined;
       throw error;
     });
     const data = answer?.data ?? [];
@@ -74,7 +76,7 @@ async function readCounted<T extends Record<string, unknown>>(
     for (const r of data) if (!out.has(String(r[idField]))) out.set(String(r[idField]), r);
     repeats = out.size === before ? repeats + 1 : 0;
     if (!data.length || data.length < size || repeats > 1 || (!toTheEnd && counted !== undefined && page * size >= counted)) {
-      return { records: [...out.values()], complete: isAll(out.size, counted) };
+      return { records: [...out.values()], complete: out.size === counted };
     }
   }
 }

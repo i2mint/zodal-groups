@@ -170,14 +170,26 @@ describe('a record that cannot be read', () => {
       const refusing = over((page, size) => (page > 2 ? refusal(404) : { data: slice(rowsTo(200), page, size) }));
       await refusing.tc.load();
       expect(refusing.read()).toBe(200);
-      const few = over((page, size) => (page > 1 ? refusal(400) : { data: slice(rowsTo(5), page, size) }));
-      await few.tc.load();
-      expect(few.read()).toBe(5);
+      for (const status of [400, 422]) {
+        const few = over((page, size) => (page > 1 ? refusal(status) : { data: slice(rowsTo(5), page, size) }));
+        await few.tc.load();
+        expect(few.read()).toBe(5);
+        // A window the server does not page beyond: a part is not given as the whole.
+        const windowed = over((page, size) => (page > 2 ? refusal(status) : { data: slice(rowsTo(350), page, size) }));
+        await expect(windowed.tc.load()).rejects.toThrow();
+      }
       const capped = over((page, size) => ({ data: slice(rowsTo(250), page, Math.min(size, 50)) }));
       await capped.tc.load();
       expect(capped.read()).toBe(250);
+      // An outage answered as an empty list, without a count, does not make an id free.
       const empty = over(() => ({ data: [] }));
-      expect((await empty.tc.create({ id: 'first', title: 'F' } as Item)).failed).toEqual([]);
+      expect((await empty.tc.create({ id: 'r1', title: 'F' } as Item)).failed).toMatchObject([{ id: 'r1', code: 'recordRead' }]);
+    });
+
+    it('more rows than asked for, then a 404 past the end: all that is counted is there', async () => {
+      const { tc, read } = over((page) => (page > 1 ? refusal(404) : { data: rowsTo(150), total: 150 }));
+      await tc.load();
+      expect(read()).toBe(150);
     });
 
     it('a page with nothing new now and then is not the end', async () => {
