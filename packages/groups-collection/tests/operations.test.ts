@@ -6,6 +6,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { createInMemoryProvider } from '@zodal/store';
+import { nodeId } from '@zodal/groups-core';
 import { defineTaggedCollection, type OperationResult, type TaggedCollection } from '../src/index.js';
 import { BACKINGS, groupsOf, items, state, type Backing, type Item } from './helpers.js';
 
@@ -117,20 +118,65 @@ describe('a record that cannot be read', () => {
     expect((await tc.create({ id: 1, title: 'again' } as never)).failed).toMatchObject([{ id: '1', code: 'exists' }]);
   });
 
-  it('a server that ignores the page asked for, or refuses one past the end, does not hold `load`', async () => {
-    const rows = Array.from({ length: 5 }, (_, i) => ({ id: `r${i}`, title: `${i}` }) as Item);
-    for (const getPage of [() => rows, (page: number) => (page > 1 ? Promise.reject(Object.assign(new Error('HTTP 404'), { status: 404 })) : rows)]) {
-      let calls = 0;
+  describe('reading page by page', () => {
+    const rowsTo = (n: number) => Array.from({ length: n }, (_, i) => ({ id: `r${i}`, title: `${i}` }) as Item);
+    const refusal = (status: number) => Promise.reject(Object.assign(new Error(`HTTP ${status}`), { status }));
+    /** A collection over a server that pages, and the pages asked of it. */
+    const over = (getPage: (page: number, size: number) => { data: Item[]; total?: number } | Promise<never>) => {
+      const asked: number[] = [];
       const inner = createInMemoryProvider<Item>([]);
       const provider = {
         ...inner,
-        getCapabilities: () => ({ ...inner.getCapabilities!(), serverPagination: true, serverSort: false }),
-        getList: async ({ pagination }: Parameters<typeof inner.getList>[0]) => (calls++, { data: await getPage(pagination?.page ?? 1), total: 9000 }),
+        getOne: () => Promise.reject(new Error('no such row')),
+        getCapabilities: () => ({ ...inner.getCapabilities!(), serverPagination: true, serverSort: false, serverFilter: false }),
+        getList: async ({ pagination }: Parameters<typeof inner.getList>[0]) => {
+          const page = pagination?.page ?? 1;
+          asked.push(page);
+          return (await getPage(page, pagination?.pageSize ?? 100)) as { data: Item[]; total: number };
+        },
       };
-      const tc = defineTaggedCollection<Item>({ provider, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
+      const tc = defineTaggedCollection<Item>({ provider, loadPageSize: 100, spaces: { tags: { profile: 'flatTags', edges: { embedded: 'tags' } } } } as never);
+      /** How many records `load` read. */
+      const read = () => rowsTo(1000).filter((r) => tc.space().nodes.has(nodeId(r.id))).length;
+      return { tc, asked, read };
+    };
+    const slice = (rows: Item[], page: number, size: number) => rows.slice((page - 1) * size, page * size);
+
+    it('a server that ignores the page asked for does not hold `load`', async () => {
+      const { tc, asked } = over(() => ({ data: rowsTo(5), total: 9000 }));
       await tc.load();
-      expect(calls).toBeLessThanOrEqual(3);
-    }
+      expect(asked.length).toBeLessThanOrEqual(3);
+    });
+
+    it('a page refused while the count says there is more fails `load`: it never gives a part as the whole', async () => {
+      for (const status of [404, 416, 503]) {
+        const { tc } = over((page, size) => (page > 1 ? refusal(status) : { data: slice(rowsTo(250), page, size), total: 250 }));
+        await expect(tc.load(), String(status)).rejects.toThrow(String(status));
+      }
+    });
+
+    it('a provider that gives no `total` is read to its end', async () => {
+      const { tc, read } = over((page, size) => ({ data: slice(rowsTo(250), page, size) }));
+      await tc.load();
+      expect(read()).toBe(250);
+      const refusing = over((page, size) => (page > 2 ? refusal(404) : { data: slice(rowsTo(200), page, size) }));
+      await refusing.tc.load();
+      expect(refusing.read()).toBe(200);
+    });
+
+    it('a page with nothing new now and then is not the end', async () => {
+      const pages = [0, 0, 1, 1, 2].map((n) => rowsTo(300).slice(n * 100, (n + 1) * 100));
+      const { tc, read } = over((page) => ({ data: pages[page - 1] ?? [], total: 500 }));
+      await tc.load();
+      expect(read()).toBe(300);
+    });
+
+    it('the page after the last may be refused in any way: an id that is not there is free', async () => {
+      for (const status of [400, 404, 416]) {
+        const { tc } = over((page, size) => (page > 2 ? refusal(status) : { data: slice(rowsTo(200), page, size), total: 200 }));
+        expect((await tc.create({ id: 'new', title: 'N' } as Item)).failed, String(status)).toEqual([]);
+      }
+    });
   });
 
   for (const { name, make: backing } of BACKINGS) {

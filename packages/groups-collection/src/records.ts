@@ -14,8 +14,9 @@ import { canPushFilter } from './rule.js';
  * may be too heavy, or refused, and such a server's own order is what its pages are built on. Any
  * other is read in one unpaged call; if that comes back capped (fewer rows than `total`), it is paged
  * after all. A server may cap its pages below the size asked: the size it gave is then used. One that
- * ignores the page asked for ends the read at its second page with nothing new. Unsorted pages are de-duplicated by id: the best an unsortable provider allows (a repeat
- * is dropped; a skip cannot be seen).
+ * ignores the page asked for ends the read at its second page in a row with nothing new. A page that
+ * cannot be read fails the whole read, unless all the records counted are there. Unsorted pages are
+ * de-duplicated by id: the best an unsortable provider allows (a repeat is dropped; a skip cannot be seen).
  */
 export const readAll = async <T extends Record<string, unknown>>(
   provider: DataProvider<T>,
@@ -45,20 +46,21 @@ async function readCounted<T extends Record<string, unknown>>(
   }
   const params = sortable ? { ...base, sort: [{ id: idField, desc: false }] } : base;
   const out = new Map<string, T>();
-  let counted = 0;
+  let counted: number | undefined; // not known: read on to an empty or a short page
   let repeats = 0;
   for (let page = 1; ; page++) {
     const before = out.size;
     const answer = await provider.getList({ ...params, pagination: { page, pageSize: size } }).catch((error: unknown) => {
-      if (page > 1 && isPastTheEnd(error)) return undefined;
+      // The end, where nothing says there is more; else what is behind it could not be read.
+      if (page > 1 && (out.size === counted || (isPastTheEnd(error) && (toTheEnd || counted === undefined)))) return undefined;
       throw error;
     });
     const data = answer?.data ?? [];
-    counted = answer?.total ?? counted;
-    if (page === 1 && data.length && data.length < size && data.length < counted) size = data.length;
+    counted = answer?.total ?? counted; // hand-written providers may leave it out
+    if (page === 1 && data.length && data.length < size && counted !== undefined && data.length < counted) size = data.length;
     for (const r of data) if (!out.has(String(r[idField]))) out.set(String(r[idField]), r);
-    if (out.size === before) repeats++;
-    if (!data.length || data.length < size || repeats > 1 || (!toTheEnd && page * size >= counted)) {
+    repeats = out.size === before ? repeats + 1 : 0;
+    if (!data.length || data.length < size || repeats > 1 || (!toTheEnd && counted !== undefined && page * size >= counted)) {
       return { records: [...out.values()], complete: out.size === counted };
     }
   }
