@@ -257,15 +257,27 @@ export async function execute<T extends Record<string, unknown>>(
     return (id) => a.before.edges.get(id) ?? added.get(id);
   };
 
-  /** Apply a fixed delta to a store space, re-validating it on a fresh state after a conflict. */
-  const applyFixed = async (rt: SpaceRuntime, delta: EdgeDelta): Promise<boolean> => {
+  /** Undo in a store space: the delta is built on what the store holds, again after each conflict. */
+  const undo = async (rt: SpaceRuntime, makeDelta: () => EdgeDelta): Promise<boolean> => {
+    let delta = makeDelta();
+    /** Whether it can be undone in what the store holds now. An unreadable store: reported as not restored, and the rest of the compensation goes on. */
+    const fits = async () => {
+      try {
+        await loadStore(rt);
+      } catch {
+        return false;
+      }
+      delta = makeDelta();
+      return applyDelta(rt.current, delta).ok;
+    };
+    if (rt.stale && !(await fits())) return false;
     for (let attempt = 0; ; attempt++) {
+      if (isEmptyDelta(delta)) return true;
       const out = await commit(rt, delta);
       if (out.kind === 'ok') return true;
       if (out.kind === 'io' || out.kind === 'unknown' || attempt >= ctx.maxRetries) return false;
       await backoff(ctx.retryDelayMs, attempt);
-      await loadStore(rt);
-      if (!applyDelta(rt.current, delta).ok) return false;
+      if (!(await fits())) return false;
     }
   };
 
@@ -284,8 +296,7 @@ export async function execute<T extends Record<string, unknown>>(
     for (const a of [...applied].reverse()) {
       const parts = partition(a.inverse, edgeLookup(a), a.owners);
       const undoIds = (everything ? [...a.owners] : us.map((u) => u.id)).filter((id) => a.owners.has(id) && !a.compensated.has(id));
-      const delta = combine(parts, undoIds, everything, a.rt.current);
-      if (isEmptyDelta(delta) || (await applyFixed(a.rt, delta))) {
+      if (await undo(a.rt, () => combine(parts, undoIds, everything, a.rt.current))) {
         for (const id of undoIds) a.compensated.add(id);
         if (everything) applied.splice(applied.indexOf(a), 1);
       } else {
@@ -489,7 +500,17 @@ export async function execute<T extends Record<string, unknown>>(
       }
       // Someone else wrote: back off, rebuild from the operation's intent on the fresh state, re-validate.
       await backoff(ctx.retryDelayMs, retries - 1);
-      await loadStore(rt);
+      try {
+        await loadStore(rt);
+      } catch (e) {
+        const refusal = out.kind === 'conflict' ? 'another writer changed the store' : `the store refused the write (${violationFailure(out.violations).reason})`;
+        await abandonAll({
+          code: 'storeWrite',
+          reason: `Space '${rt.name}': ${refusal}, and reading it again to retry failed: ${message(e)}`,
+          violations: out.violations,
+        });
+        break;
+      }
       const { dropped, all } = validate(rt);
       if (all) {
         await abandonAll(all);
@@ -512,6 +533,9 @@ export async function execute<T extends Record<string, unknown>>(
     const out = await commit(rt, delta);
     if (out.kind === 'ok') applied.push({ rt, delta, inverse: out.inverse, before: out.before, owners: new Set(ids()), compensated: new Set() });
   }
+
+  // What a record holds after an outcome that could not be told is not in the embedded caches.
+  if (failed.some((f) => f.inconsistent)) for (const rt of plan.spaces) if (rt.mode === 'embedded') rt.stale = true;
 
   // 6. the inverse, split per item ──────────────────────────────────────────
   const finalIds = new Set(ids());

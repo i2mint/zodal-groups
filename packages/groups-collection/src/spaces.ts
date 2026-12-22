@@ -130,7 +130,7 @@ export interface SpaceRuntime {
   readonly vocabularyNodes: ReadonlySet<string>;
   /** The space as last seen. */
   current: GroupSpace;
-  /** Embedded: the cache could not follow a write; re-derive before the next operation. */
+  /** `current` may be behind (a cache that could not follow a write, a store that could not be read): load before the next operation. */
   stale: boolean;
   /** Mint the id of a new membership edge `parent ⊃ child`. */
   mintEdge(parent: string, child: string, kind?: EdgeKind): Edge;
@@ -260,10 +260,12 @@ export function resyncEmbedded(rt: SpaceRuntime, records: ReadonlyMap<string, Re
 
 /**
  * Load a store space. A store with `loadVersioned` gives the epoch with the space (one read), so
- * the next write expects it too; otherwise the epoch is learned again from the next apply.
+ * the next write expects it too; otherwise the epoch is learned again from the next apply. When the
+ * store cannot be read, this rejects and the space is `stale`: the next operation reads it first.
  */
 export async function loadStore(rt: SpaceRuntime): Promise<void> {
   const store = rt.store!;
+  rt.stale = true; // until the read below succeeds
   if (store.loadVersioned) {
     const { space, epoch } = await store.loadVersioned();
     rt.current = space;
@@ -315,7 +317,16 @@ export async function commit(rt: SpaceRuntime, delta: EdgeDelta): Promise<Commit
     // gives the store's state — unless something is off, and then we ask the store.
     const local = applyDelta(before, delta);
     if (local.ok && local.value.revision === result.value.revision) rt.current = local.value;
-    else rt.current = await rt.store!.load();
+    else {
+      try {
+        rt.current = await rt.store!.load();
+      } catch {
+        // The write landed, so this is no failure of it: keep the nearest view we have. It is `stale`:
+        // the store is read before anything else is written to it.
+        if (local.ok) rt.current = local.value;
+        rt.stale = true;
+      }
+    }
   }
   return { kind: 'ok', inverse: result.value.inverse, before };
 }
