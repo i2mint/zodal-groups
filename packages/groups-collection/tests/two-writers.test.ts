@@ -429,18 +429,18 @@ describe('undoing a half-done operation: ranks, rules and groups that went (#97)
   });
 
   it('thousands of memberships of which one breaks a rule: the others come back (#100)', async () => {
-    const ids = Array.from({ length: 4000 }, (_, i) => `g${i}`);
-    const status = [edge('status', 'todo'), edge('status', 'done'), edge('todo', 'k')];
-    const edges = [...status, ...ids.map((g) => edge(g, 'k'))];
+    // `a` comes back into `status` while its member `c` is in `done`: what the rule names is `c`, so all are tried.
     const nodes = [{ id: N('status'), family: { maxPerItem: 1 } }];
+    const edges = [edge('status', 'done'), edge('a', 'c')];
     const [left, now] = [createMemoryGroupStore({ profile: 'polyhierarchy' }), createMemoryGroupStore({ profile: 'polyhierarchy' })];
-    await write(left, { addedNodes: nodes, added: edges });
-    await write(now, { addedNodes: nodes, added: [...edges, edge('done', 'a')] });
-    const added = ids.map((g) => edge(g, 'a'));
-    added.splice(1234, 0, edge('todo', 'a'));
+    await write(left, { addedNodes: [...nodes, { id: N('w') }], added: edges });
+    await write(now, { addedNodes: [...nodes, { id: N('w') }], added: [...edges, edge('done', 'c')] });
+    const ids = Array.from({ length: 4000 }, (_, i) => `i${i}`);
+    const added = ids.map((id) => edge('w', id));
+    added.splice(1234, 0, edge('status', 'a'));
     const { delta, leftOut } = fitUndo({ added }, { left: await left.load(), now: await now.load(), gone: new Set() });
-    expect(delta.added!.map((e) => e.parent)).toEqual(ids);
-    expect(leftOut).toMatchObject([{ id: 'a', reason: expect.stringMatching(/not put back in 'todo'/) }]);
+    expect(delta.added!.map((e) => e.child)).toEqual(ids);
+    expect(leftOut).toMatchObject([{ id: 'a', reason: expect.stringMatching(/not put back in 'status'/) }]);
   });
 
   it('a tie that was there before is given back as it was', async () => {
