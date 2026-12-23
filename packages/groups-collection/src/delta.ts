@@ -12,7 +12,7 @@
  * group nodes, group-to-group edges, tombstones of emptied groups — is shared.
  */
 
-import { applyDelta, compareOrder, edgesInto, edgesOf, orderBetween, type Edge, type EdgeDelta, type EdgeId, type GroupSpace, type Node, type NodeId } from '@zodal/groups-core';
+import { applyDelta, canApply, compareOrder, edgesInto, edgesOf, orderBetween, type Edge, type EdgeDelta, type EdgeId, type GroupSpace, type Node, type NodeId } from '@zodal/groups-core';
 
 /** A delta split by owner. */
 export interface Partitioned {
@@ -143,8 +143,9 @@ export interface LeftOut {
  *   restored nor removed: `leftOut` says what was not restored.
  * - An item that will have no record stays where the write did not put it: a membership may well be there before
  *   its record is. `leftOut` names those that came since.
- * - A membership the space now refuses (it would close a cycle) is left out, and the others are put back.
- * - A rank that somebody else's member has by now is given anew, right after theirs.
+ * - A membership the space now refuses (it would close a cycle, or break a family's rule) is left out, and the
+ *   others are put back.
+ * - A rank that another member was given since is given anew, right after theirs. A tie that was there before stays.
  *
  * A group deleted and made again under the same id is taken for the same group.
  */
@@ -202,42 +203,57 @@ export function fitUndo(
   }
   for (const id of removed) {
     const e = left.edges.get(id);
-    if (!e || now.edges.has(id)) continue;
-    // Not under its id any more: taken out, or moved with its group, which then has another id.
+    if (!e || now.edges.has(id) || now.nodes.has(e.parent) || gone.has(e.child)) continue; // `gone`: said above
+    // Its group is gone: deleted, or renamed or merged, and then the membership went along. Which of these cannot be told.
     for (const other of edgesInto(now, e.child)) {
-      if (left.edges.has(other.id) || left.nodes.has(other.parent) || now.nodes.has(e.parent)) continue;
-      leftOut.push({ id: e.child, reason: `it is still in '${other.parent}', which another writer made of '${e.parent}'` });
+      if (left.edges.has(other.id)) continue;
+      leftOut.push({ id: e.child, reason: `it is now in '${other.parent}', by another writer's change, and '${e.parent}', where this write put it, is gone: check whether it belongs there` });
     }
   }
   // Before the pruning: a tombstone of a node that is no longer as it was is someone else's node now.
   const removedNodes = (delta.removedNodes ?? []).filter((n) => !now.nodes.has(n.id) || sameData(now.nodes.get(n.id), n));
-  let fitted = alreadyThere(now, compact({ added: freshRanks(now, added, removing), removed, upsertNodes, addedNodes, removedNodes }));
-  for (;;) {
-    const pruned = pruneTombstones(now, fitted);
-    const dry = isEmptyDelta(pruned) ? undefined : applyDelta(now, pruned);
-    if (!dry || dry.ok) return { delta: pruned, leftOut };
-    const refused = new Map(dry.violations.flatMap((v) => (v.edge ? [[v.edge.id as string, v.message] as const] : [])));
-    const kept = (fitted.added ?? []).filter((e) => !refused.has(e.id) || removing.has(e.id));
-    if (kept.length === (fitted.added ?? []).length) return { delta: pruned, leftOut }; // not for a membership: the caller reports it
-    for (const e of fitted.added ?? []) if (!kept.includes(e)) leftOut.push({ id: e.child, reason: `it was not put back in '${e.parent}': ${refused.get(e.id)}` });
-    fitted = compact({ ...fitted, added: kept });
+  const isNewRank = (e: Edge): boolean => keepsRank.has(e.id) || left.edges.get(e.id)?.order !== e.order;
+  const staysIn = (group: NodeId): Edge[] => edgesOf(now, group).filter((e) => !removing.has(e.id) || keepsRank.has(e.id));
+  const fitted = alreadyThere(now, compact({ added: freshRanks(added, staysIn, isNewRank), removed, upsertNodes, addedNodes, removedNodes }));
+  const pruned = pruneTombstones(now, fitted);
+  const violations = canApply(now, pruned);
+  if (!violations.length) return { delta: pruned, leftOut };
+
+  // What a violation names is the item, and one of its memberships: not always the one at fault. So each is tried.
+  const blamed = new Set(violations.map((v) => v.edge?.child));
+  const isDoubtful = (e: Edge): boolean => blamed.has(e.child) && !removing.has(e.id);
+  const doubtful = (fitted.added ?? []).filter(isDoubtful);
+  const others = (fitted.added ?? []).filter((e) => !isDoubtful(e));
+  const base = applyDelta(now, compact({ ...pruned, added: others }));
+  if (!base.ok || !doubtful.length) return { delta: pruned, leftOut }; // not for a membership to put back: the caller reports it
+  const back: Edge[] = [];
+  for (const e of doubtful) {
+    const [refusal] = canApply(base.value, { added: [...back, e] });
+    if (refusal) leftOut.push({ id: e.child, reason: `it was not put back in '${e.parent}': ${refusal.message}` });
+    else back.push(e);
   }
+  return { delta: pruneTombstones(now, compact({ ...fitted, added: [...others, ...back] })), leftOut };
 }
 
-/** `added`, where a rank that another member of the group has in `space` is replaced by one right after it. */
-function freshRanks(space: GroupSpace, added: readonly Edge[], removing: ReadonlySet<string>): Edge[] {
-  const taken = new Map<NodeId, string[]>();
-  return added.map((e) => {
-    if (e.order === undefined) return e;
-    let ranks = taken.get(e.parent);
-    if (!ranks) {
-      ranks = [
-        ...edgesOf(space, e.parent).filter((x) => !removing.has(x.id) && x.id !== e.id).map((x) => x.order),
-        ...added.filter((x) => x.parent === e.parent && x !== e).map((x) => x.order),
-      ].filter((r): r is string => r !== undefined);
-      taken.set(e.parent, ranks);
+/**
+ * `added`, where a rank that another member of the group was given since (`isNewRank`) is replaced by one right
+ * after it. `staysIn` gives the members a group has besides those that are added.
+ */
+function freshRanks(added: readonly Edge[], staysIn: (group: NodeId) => Edge[], isNewRank: (e: Edge) => boolean): Edge[] {
+  const groups = new Map<NodeId, { taken: Set<string>; ranks: string[] }>();
+  const ranksOf = (group: NodeId): { taken: Set<string>; ranks: string[] } => {
+    let found = groups.get(group);
+    if (!found) {
+      const ranked = staysIn(group).flatMap((e) => (e.order === undefined ? [] : [{ order: e.order, isNew: isNewRank(e) }]));
+      found = { taken: new Set(ranked.filter((r) => r.isNew).map((r) => r.order)), ranks: ranked.map((r) => r.order) };
+      groups.set(group, found);
     }
-    if (!edgesOf(space, e.parent).some((x) => x.order === e.order && !removing.has(x.id) && x.id !== e.id)) return e;
+    return found;
+  };
+  for (const e of added) if (e.order !== undefined) ranksOf(e.parent).ranks.push(e.order);
+  return added.map((e) => {
+    if (e.order === undefined || !ranksOf(e.parent).taken.has(e.order)) return e;
+    const { ranks } = ranksOf(e.parent);
     const next = ranks.filter((r) => compareOrder(r, e.order) > 0).sort(compareOrder)[0];
     const order = orderBetween(e.order, next);
     ranks.push(order);

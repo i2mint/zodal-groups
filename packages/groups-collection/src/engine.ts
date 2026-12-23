@@ -412,6 +412,7 @@ export async function execute<T extends Record<string, unknown>>(
       return join.some((g) => !groups.has(g)) || leave.some((g) => groups.has(g));
     });
     if (!lost.length) {
+      // Read, then written: a provider has no revision to write against, so a change made between the two is lost.
       undoRecord.set(u, async () => {
         const now = await readRecord(ctx, u.id);
         if ('error' in now) throw now.error;

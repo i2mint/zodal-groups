@@ -342,3 +342,79 @@ describe('the undo of any half-done create or delete, whatever another writer di
     }
   });
 });
+
+describe('undoing a half-done operation: ranks, rules and groups that went (#97)', () => {
+  const ranked = { ...PROFILES.polyhierarchy, name: 'ranked', ordered: true };
+  /** Two spaces: the write to the second one fails, after `meanwhile` has changed the first. */
+  const half = async ({ profile = 'polyhierarchy', nodes, first: firstEdges, second: secondEdges = [], meanwhile = async () => undefined }: { profile?: 'polyhierarchy' | typeof ranked; nodes?: EdgeDelta['addedNodes']; first: EdgeDelta['added']; second?: EdgeDelta['added']; meanwhile?: (store: GroupStore) => Promise<unknown> }) => {
+    const first = createMemoryGroupStore({ profile });
+    await write(first, { ...(nodes ? { addedNodes: nodes } : {}), added: firstEdges });
+    const second = interceptStore(createMemoryGroupStore({ profile: 'polyhierarchy', edges: secondEdges }), async () => {
+      await meanwhile(first);
+      throw new Error('disk full');
+    });
+    const tc = defineTaggedCollection<Item>({ provider: createInMemoryProvider(items()), spaces: { first: { edges: first }, second: { edges: second } }, retryDelayMs: 0 });
+    await tc.load();
+    return { tc, first };
+  };
+  const elsewhere = async (store: GroupStore) => {
+    const tc = defineTaggedCollection<Item>({ provider: createInMemoryProvider(items()), spaces: { first: { edges: store } } });
+    await tc.load();
+    return tc;
+  };
+  const members = async (store: GroupStore, group: string) => [...edgesOf(await store.load(), N(group))].sort((p, q) => compareOrder(p.order, q.order)).map((e) => ({ id: e.child as string, order: e.order }));
+  const groupsIn = async (store: GroupStore, id: string) => [...(await store.load()).edges.values()].filter((e) => e.child === id).map((e) => e.parent as string).sort();
+
+  it('a rank the write gave to a member that keeps it is not given twice', async () => {
+    const { tc, first } = await half({
+      profile: ranked,
+      first: [edge('x', 'a', { order: 'V' }), edge('x', 'c')],
+      second: [edge('y', 'a')],
+      meanwhile: (s) => write(s, { added: [edge('x', 'd', { order: 'z' })] }),
+    });
+    expect((await tc.mergeItems('a', 'b')).ok).toBe(false);
+    const now = await members(first, 'x');
+    expect(now.map((m) => m.id).sort()).toEqual(['a', 'c', 'd']);
+    expect(new Set(now.map((m) => m.order)).size).toBe(3);
+  });
+
+  it('a tie that was there before is given back as it was', async () => {
+    const { tc, first } = await half({ profile: ranked, first: [edge('x', 'a', { order: 'V' }), edge('x', 'b', { order: 'V' })], second: [edge('y', 'a')] });
+    await tc.deleteItem('a');
+    expect((await members(first, 'x')).map((m) => m.order)).toEqual(['V', 'V']);
+  });
+
+  it.each([[['todo', 'w']], [['w', 'todo']]])('a family rule leaves out the membership that breaks it, and no other: %s', async (groups) => {
+    const { tc, first } = await half({
+      nodes: [{ id: N('status'), family: { maxPerItem: 1 } }],
+      first: [edge('status', 'todo'), edge('status', 'done'), edge('done', 'c'), edge('todo', 'b'), edge('w', 'c'), ...groups.map((g) => edge(g, 'a'))],
+      second: [edge('y', 'a')],
+      meanwhile: (s) => write(s, { added: [edge('done', 'a')] }),
+    });
+    const r = await tc.deleteItem('a');
+    expect(await groupsIn(first, 'a')).toEqual(['done', 'w']);
+    expect(r.failed[0]!.reason).toMatch(/not put back in 'todo'/);
+    expect(r.failed[0]!.reason).not.toMatch(/not put back in 'w'/);
+  });
+
+  it('a group merged into one that was there: the item says where it is now', async () => {
+    const { tc, first } = await half({
+      first: [edge('x', 'a'), edge('x', 'b'), edge('w', 'c')],
+      second: [edge('y', 'a')],
+      meanwhile: async (s) => { expect((await (await elsewhere(s)).mergeGroups('x', 'w')).ok).toBe(true); },
+    });
+    const r = await tc.mergeItems('a', 'd');
+    expect(await groupsIn(first, 'd')).toEqual(['w']);
+    expect(r.failed.find((f) => f.id === 'd')).toMatchObject({ inconsistent: true, reason: expect.stringMatching(/now in 'w'.*'x'.* is gone/) });
+  });
+
+  it('a create whose group was renamed says so once', async () => {
+    const { tc } = await half({
+      first: [edge('x', 'b')],
+      second: [edge('y', 'c')],
+      meanwhile: async (s) => { expect((await (await elsewhere(s)).renameGroup('x', 'renamed', { by: 'id' })).ok).toBe(true); },
+    });
+    const r = await tc.create({ id: 'e', title: 'New' }, { groups: { first: ['x'], second: ['y'] } });
+    expect(r.failed[0]!.reason.match(/in 'renamed'/g)).toHaveLength(1);
+  });
+});
