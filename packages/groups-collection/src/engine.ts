@@ -29,7 +29,7 @@
 import { applyDelta, edgesInto, nodeId, type Edge, type EdgeDelta, type EdgeId, type GroupSpace, type Node, type Violation } from '@zodal/groups-core';
 import type { DataProvider } from '@zodal/store';
 import { combine, fitUndo, isEmptyDelta, partition, sameData, type LeftOut } from './delta.js';
-import { commit, fieldGroups, isRecordEdge, loadStore, nextField, recordEdgeGroup, resyncEmbedded, type SpaceRuntime } from './spaces.js';
+import { commit, fieldGroups, isRecordEdge, loadStore, nextField, recordEdgeGroup, resyncEmbedded, type FieldOrder, type SpaceRuntime } from './spaces.js';
 import { readRecord } from './records.js';
 import type { CollectionInverse, Failure, ItemInverse, OperationResult, RecordOp } from './types.js';
 
@@ -412,8 +412,13 @@ export async function execute<T extends Record<string, unknown>>(
       return join.some((g) => !groups.has(g)) || leave.some((g) => groups.has(g));
     });
     if (!lost.length) {
-      const restore = Object.fromEntries(Object.keys(written.patch).map((k) => [k, prev[k]])) as Partial<T>;
-      undoRecord.set(u, () => ctx.provider.update(u.id, restore));
+      undoRecord.set(u, async () => {
+        const now = await readRecord(ctx, u.id);
+        if ('error' in now) throw now.error;
+        if ('missing' in now) throw new Error('another writer deleted it');
+        const restore = fieldRestore(written, prev, now.record);
+        if (Object.keys(restore).length) await ctx.provider.update(u.id, restore as Partial<T>);
+      });
       return true;
     }
     if (threw) {
@@ -617,7 +622,23 @@ export async function execute<T extends Record<string, unknown>>(
 /** An embedded field write: the patch, and what it must leave in each field (checked by reading back). */
 interface FieldWrite {
   readonly patch: Record<string, unknown>;
-  readonly checks: ReadonlyArray<{ readonly field: string; readonly join: readonly string[]; readonly leave: readonly string[] }>;
+  readonly checks: ReadonlyArray<{ readonly field: string; readonly join: readonly string[]; readonly leave: readonly string[]; readonly order: FieldOrder }>;
+}
+
+/**
+ * What to write to undo `written` in the record as it is `now`: a field nobody changed since is as it was before, order
+ * and all. In one that another writer changed, only the groups this write put in or took out are put right.
+ */
+function fieldRestore(written: FieldWrite, prev: Readonly<Record<string, unknown>>, now: Readonly<Record<string, unknown>>): Record<string, unknown> {
+  const restore: Record<string, unknown> = {};
+  for (const { field, join, leave, order } of written.checks) {
+    const had = new Set(fieldGroups(prev[field]));
+    const next = sameData(now[field], written.patch[field])
+      ? prev[field]
+      : nextField(now[field], new Set(join.filter((g) => !had.has(g))), leave.filter((g) => had.has(g)), order);
+    if (!sameData(now[field], next)) restore[field] = next;
+  }
+  return restore;
 }
 
 /**
@@ -656,7 +677,7 @@ function fieldPatches<T extends Record<string, unknown>>(
       const prior = patches.get(id);
       patches.set(id, {
         patch: { ...(prior?.patch ?? {}), [rt.field!]: next },
-        checks: [...(prior?.checks ?? []), { field: rt.field!, join, leave }],
+        checks: [...(prior?.checks ?? []), { field: rt.field!, join, leave, order: rt.fieldOrder }],
       });
     }
   }
