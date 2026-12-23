@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import { compareOrder, createMemoryGroupStore, deleteNodeDelta, edgeId, edgesOf, makeEdge, nodeId, PROFILES, type EdgeDelta, type GroupStore } from '@zodal/groups-core';
 import { createInMemoryProvider } from '@zodal/store';
+import { fitUndo } from '../src/delta.js';
 import { defineTaggedCollection } from '../src/index.js';
 import { flakyProvider, groupsOf, interceptStore, items, type Item } from './helpers.js';
 
@@ -374,8 +375,16 @@ describe('undoing a half-done operation: ranks, rules and groups that went (#97)
     });
     expect((await tc.mergeItems('a', 'b')).ok).toBe(false);
     const now = await members(first, 'x');
-    expect(now.map((m) => m.id).sort()).toEqual(['a', 'c', 'd']);
+    expect(now.map((m) => m.id)).toEqual(['a', 'c', 'd']); // `a` before `c`, as it was
     expect(new Set(now.map((m) => m.order)).size).toBe(3);
+  });
+
+  it('members that come back beside one with their rank keep their order', async () => {
+    const [left, now] = [createMemoryGroupStore({ profile: ranked }), createMemoryGroupStore({ profile: ranked, edges: [edge('x', 'd', { order: 'V' }), edge('x', 'e', { order: 'W' })] })];
+    const added = ['a', 'b', 'c'].map((id) => edge('x', id, { order: 'V' }));
+    const { delta } = fitUndo({ added }, { left: await left.load(), now: await now.load(), gone: new Set() });
+    await write(now, delta);
+    expect((await members(now, 'x')).map((m) => m.id)).toEqual(['d', 'a', 'b', 'c', 'e']);
   });
 
   it('a tie that was there before is given back as it was', async () => {
@@ -395,6 +404,22 @@ describe('undoing a half-done operation: ranks, rules and groups that went (#97)
     expect(await groupsIn(first, 'a')).toEqual(['done', 'w']);
     expect(r.failed[0]!.reason).toMatch(/not put back in 'todo'/);
     expect(r.failed[0]!.reason).not.toMatch(/not put back in 'w'/);
+  });
+
+  it('a family rule broken by a member of the item, which is a group too, costs one membership', async () => {
+    const { tc, first } = await half({
+      nodes: [{ id: N('status'), family: { maxPerItem: 1 } }],
+      first: [edge('status', 'a'), edge('w', 'a'), edge('w', 'b'), edge('a', 'c'), edge('status', 'done'), edge('done', 'd')],
+      second: [edge('y', 'a')],
+      meanwhile: (s) => write(s, { added: [edge('done', 'c')] }),
+    });
+    const r = await tc.deleteItem('a');
+    expect(await groupsIn(first, 'a')).toContain('w');
+    expect(await groupsIn(first, 'c')).toContain('done');
+    expect([...(await groupsIn(first, 'a')), ...(await groupsIn(first, 'c'))]).toHaveLength(3);
+    const reasons = r.failed.map((f) => f.reason).join();
+    expect(reasons.match(/not put back in/g)).toHaveLength(1);
+    expect(reasons).not.toMatch(/not put back in 'w'/);
   });
 
   it('a group merged into one that was there: the item says where it is now', async () => {
