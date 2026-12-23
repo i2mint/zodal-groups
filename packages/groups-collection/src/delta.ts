@@ -146,6 +146,8 @@ export interface LeftOut {
  * - A membership the space now refuses (it would close a cycle, or break a family's rule) is left out, and the
  *   others are put back.
  * - A rank that another member was given since is given anew, right beside theirs. A tie that was there before stays.
+ * - A member that comes back goes before those that had no rank, and so came after it, also when they keep the ranks
+ *   the write gave them.
  *
  * A group deleted and made again under the same id is taken for the same group.
  */
@@ -215,8 +217,10 @@ export function fitUndo(
   const isNewRank = (e: Edge): boolean => keepsRank.has(e.id) || left.edges.get(e.id)?.order !== e.order;
   /** The ranks before the write of the members that keep the one it gave them. */
   const wasRanked = new Map((delta.added ?? []).filter((e) => keepsRank.has(e.id)).map((e) => [e.id, { order: e.order }]));
+  /** Of those, the ones that had none, and that nobody moved since: they came after every member with a rank. */
+  const wasLast = (e: Edge): boolean => wasRanked.has(e.id) && wasRanked.get(e.id)!.order === undefined && !isChanged(e.id);
   const staysIn = (group: NodeId): Edge[] => edgesOf(now, group).filter((e) => !removing.has(e.id) || keepsRank.has(e.id));
-  const fitted = alreadyThere(now, compact({ added: freshRanks(added, staysIn, isNewRank, (e) => wasRanked.get(e.id)), removed, upsertNodes, addedNodes, removedNodes }));
+  const fitted = alreadyThere(now, compact({ added: freshRanks(added, { staysIn, isNewRank, wasLast, wasRanked: (e) => wasRanked.get(e.id) }), removed, upsertNodes, addedNodes, removedNodes }));
   const pruned = pruneTombstones(now, fitted);
   const violations = canApply(now, pruned);
   if (!violations.length) return { delta: pruned, leftOut };
@@ -224,7 +228,7 @@ export function fitUndo(
   // What a violation names is the item, and one of its memberships: not always the one at fault. So each is tried.
   const blamed = new Set(violations.map((v) => v.edge?.child));
   // Nor always one that is put back: when a group comes back into another, it is a member of it that is one too many
-  // there. Then every membership is tried.
+  // there. Then every membership is tried. In halves: those that are fine together need no more than one try.
   const comesBack = (e: Edge): boolean => !removing.has(e.id);
   for (const isDoubtful of [(e: Edge): boolean => comesBack(e) && blamed.has(e.child), comesBack]) {
     const doubtful = (fitted.added ?? []).filter(isDoubtful);
@@ -232,31 +236,46 @@ export function fitUndo(
     const base = applyDelta(now, compact({ ...pruned, added: others }));
     if (!base.ok || !doubtful.length) continue;
     const back: Edge[] = [];
-    for (const e of doubtful) {
-      const [refusal] = canApply(base.value, { added: [...back, e] });
-      if (refusal) leftOut.push({ id: e.child, reason: `it was not put back in '${e.parent}': ${refusal.message}` });
-      else back.push(e);
-    }
+    let space = base.value;
+    const putBack = (edges: readonly Edge[]): void => {
+      const [refusal] = canApply(space, { added: edges });
+      const next = refusal ? undefined : applyDelta(space, { added: edges });
+      if (next?.ok) {
+        space = next.value;
+        back.push(...edges);
+      } else if (edges.length > 1) {
+        const half = Math.ceil(edges.length / 2);
+        putBack(edges.slice(0, half));
+        putBack(edges.slice(half));
+      } else leftOut.push({ id: edges[0]!.child, reason: `it was not put back in '${edges[0]!.parent}': ${refusal?.message}` });
+    };
+    putBack(doubtful);
     return { delta: pruneTombstones(now, compact({ ...fitted, added: [...others, ...back] })), leftOut };
   }
   return { delta: pruned, leftOut }; // not for a membership to put back: the caller reports it
 }
 
 /**
- * `added`, where a rank that another member of the group was given since (`isNewRank`) is replaced by one right
- * beside it: before a member that came after it by its rank of before (`wasRanked`), else after. `staysIn` gives the
- * members a group has besides those that are added.
+ * `added`, with a new rank where its own is another member's by now (`isNewRank`): right beside it, before a member
+ * that came after it by its rank of before (`wasRanked`), else after. And where its own is not before that of a
+ * member that came after all with a rank (`wasLast`): right before the first of these. `staysIn` gives the members a
+ * group has besides those that are added.
  */
 function freshRanks(
   added: readonly Edge[],
-  staysIn: (group: NodeId) => Edge[],
-  isNewRank: (e: Edge) => boolean,
-  wasRanked: (e: Edge) => Pick<Edge, 'order'> | undefined,
+  { staysIn, isNewRank, wasLast, wasRanked }: {
+    staysIn: (group: NodeId) => Edge[];
+    isNewRank: (e: Edge) => boolean;
+    wasLast: (e: Edge) => boolean;
+    wasRanked: (e: Edge) => Pick<Edge, 'order'> | undefined;
+  },
 ): Edge[] {
   interface Ranks {
     /** The ranks given since, each with the member that has it. */
     taken: Map<string, Edge>;
     ranks: string[];
+    /** The first rank of a member that came after all with a rank. */
+    end: string | undefined;
     /** The last rank given in place of a taken one: the next goes after it. */
     given: Map<string, string>;
   }
@@ -265,25 +284,55 @@ function freshRanks(
     let found = groups.get(group);
     if (!found) {
       const ranked = staysIn(group).filter((e) => e.order !== undefined);
-      found = { taken: new Map(ranked.filter(isNewRank).map((e) => [e.order!, e])), ranks: ranked.map((e) => e.order!), given: new Map() };
+      const [end] = ranked.filter(wasLast).map((e) => e.order!).sort(compareOrder);
+      found = { taken: new Map(ranked.filter(isNewRank).map((e) => [e.order!, e])), ranks: ranked.map((e) => e.order!), end, given: new Map() };
       groups.set(group, found);
     }
     return found;
   };
+  /** The rank right before `next`. A rank from elsewhere may leave no room there (`orderBetween`): then further up, else after it. */
+  const before = (ranks: string[], next: string): string => {
+    const lower = ranks.filter((r) => r < next).sort(compareOrder);
+    for (let at = next; ; at = lower.pop()!) {
+      const rank = between(lower.at(-1), at);
+      if (rank !== undefined) return rank;
+      if (!lower.length) return after(ranks, next);
+    }
+  };
+  /** The rank right after `from`, or further down when there is no room. */
+  const after = (ranks: string[], from: string): string => {
+    const higher = ranks.filter((r) => r > from).sort(compareOrder);
+    for (let at = from; ; at = higher.shift()!) {
+      const rank = between(at, higher[0]);
+      if (rank !== undefined) return rank;
+    }
+  };
   for (const e of added) if (e.order !== undefined) ranksOf(e.parent).ranks.push(e.order);
-  return added.map((e) => {
-    const { taken, ranks, given } = ranksOf(e.parent);
-    const other = e.order === undefined ? undefined : taken.get(e.order);
-    if (e.order === undefined || !other) return e;
-    const was = wasRanked(other);
-    const isBefore = was !== undefined && compareOrder(e.order, was.order) < 0;
-    const from = isBefore ? ranks.filter((r) => r < e.order!).sort(compareOrder).at(-1) : (given.get(e.order) ?? e.order);
-    const next = isBefore ? e.order : ranks.filter((r) => r > from!).sort(compareOrder)[0];
-    const order = orderBetween(from, next);
+  const fresh = new Map<Edge, string>();
+  // In their order of before: each goes after the one that went before it.
+  for (const e of added.filter((x) => x.order !== undefined).sort((x, y) => compareOrder(x.order, y.order))) {
+    const { taken, ranks, end, given } = ranksOf(e.parent);
+    const own = e.order!;
+    const other = taken.get(own);
+    const isPastEnd = end !== undefined && own >= end;
+    if (!isPastEnd && !other) continue;
+    const was = other && wasRanked(other);
+    const isBefore = was !== undefined && compareOrder(own, was.order) < 0;
+    const order = isPastEnd ? before(ranks, end) : isBefore ? before(ranks, own) : after(ranks, given.get(own) ?? own);
     ranks.push(order);
-    given.set(e.order, order);
-    return { ...e, order };
-  });
+    given.set(own, order);
+    fresh.set(e, order);
+  }
+  return added.map((e) => (fresh.has(e) ? { ...e, order: fresh.get(e)! } : e));
+}
+
+/** `orderBetween`, or none where no rank fits. */
+function between(before: string | undefined, after: string | undefined): string | undefined {
+  try {
+    return orderBetween(before, after);
+  } catch {
+    return undefined;
+  }
 }
 
 /** Deep equality for plain JSON-like data (node fields). */

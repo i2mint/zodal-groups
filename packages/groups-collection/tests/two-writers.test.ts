@@ -387,6 +387,62 @@ describe('undoing a half-done operation: ranks, rules and groups that went (#97)
     expect((await members(now, 'x')).map((m) => m.id)).toEqual(['d', 'a', 'b', 'c', 'e']);
   });
 
+  it('members that come back go before those that had no rank, though these keep the one they were given (#100)', async () => {
+    const { tc, first } = await half({
+      profile: ranked,
+      first: [edge('x', 'm', { order: 'W' }), edge('x', 'a', { order: 'z' }), edge('x', 'c'), edge('x', 'e')],
+      second: [edge('y', 'a')],
+      meanwhile: (s) => write(s, { added: [edge('x', 'd', { order: 'zz' })] }),
+    });
+    expect((await tc.mergeItems('a', 'b')).ok).toBe(false);
+    expect((await members(first, 'x')).map((m) => m.id)).toEqual(['m', 'a', 'c', 'e', 'd']);
+  });
+
+  /** What the undo makes of `x`, which another writer touched since: `added` comes back, and `kept` had no rank before the write. */
+  const undone = async (added: ReturnType<typeof edge>[], kept: Record<string, string>, theirs: ReturnType<typeof edge>[]) => {
+    const given = Object.entries(kept).map(([id, order]) => edge('x', id, { order }));
+    const [left, now] = [given, [...given, ...theirs]].map((edges) => createMemoryGroupStore({ profile: ranked, edges }));
+    const back = [...added, ...given.map(({ order: _, ...e }) => e)];
+    const { delta } = fitUndo({ added: back, removed: given.map((e) => e.id) }, { left: await left!.load(), now: await now!.load(), gone: new Set() });
+    await write(now!, delta);
+    const all = await members(now!, 'x');
+    expect(new Set(all.map((m) => m.order)).size).toBe(all.length);
+    return all.map((m) => m.id);
+  };
+
+  it('several that come back keep their order, whichever comes first in the delta (#100)', async () => {
+    const back = [edge('x', 'b', { order: 'z' }), edge('x', 'a', { order: 'k' }), edge('x', 'm', { order: '3' })];
+    expect(await undone(back, { c: 'V', e: 'k' }, [edge('x', 'd', { order: 'zz' })])).toEqual(['m', 'a', 'b', 'c', 'e', 'd']);
+  });
+
+  it('a member without a rank that somebody moved to the front does not draw the others there (#100)', async () => {
+    const [left, now] = ['V', '1'].map((order) => createMemoryGroupStore({ profile: ranked, edges: [edge('x', 'm', { order: '5' }), edge('x', 'c', { order })] }));
+    const { delta } = fitUndo({ added: [edge('x', 'a', { order: 'k' }), edge('x', 'c')], removed: [edge('x', 'c').id] }, { left: await left!.load(), now: await now!.load(), gone: new Set() });
+    await write(now!, delta);
+    expect((await members(now!, 'x')).map((m) => m.id)).toEqual(['c', 'm', 'a']);
+  });
+
+  it('where no rank fits beside the member, the undo puts it as near as it can (#101)', async () => {
+    expect(await undone([edge('x', 'a', { order: 'V' })], { c: 'V0' }, [edge('x', 'd', { order: 'V' })])).toEqual(['d', 'c', 'a']);
+    expect(await undone([edge('x', 'a', { order: 'V' })], { c: '0' }, [edge('x', 'd', { order: 'k' })])).toEqual(['c', 'a', 'd']);
+    expect(await undone([edge('x', 'a', { order: 'V' })], { c: 'A0' }, [edge('x', 'd', { order: 'A' })])).toEqual(['a', 'd', 'c']);
+  });
+
+  it('thousands of memberships of which one breaks a rule: the others come back (#100)', async () => {
+    const ids = Array.from({ length: 4000 }, (_, i) => `g${i}`);
+    const status = [edge('status', 'todo'), edge('status', 'done'), edge('todo', 'k')];
+    const edges = [...status, ...ids.map((g) => edge(g, 'k'))];
+    const nodes = [{ id: N('status'), family: { maxPerItem: 1 } }];
+    const [left, now] = [createMemoryGroupStore({ profile: 'polyhierarchy' }), createMemoryGroupStore({ profile: 'polyhierarchy' })];
+    await write(left, { addedNodes: nodes, added: edges });
+    await write(now, { addedNodes: nodes, added: [...edges, edge('done', 'a')] });
+    const added = ids.map((g) => edge(g, 'a'));
+    added.splice(1234, 0, edge('todo', 'a'));
+    const { delta, leftOut } = fitUndo({ added }, { left: await left.load(), now: await now.load(), gone: new Set() });
+    expect(delta.added!.map((e) => e.parent)).toEqual(ids);
+    expect(leftOut).toMatchObject([{ id: 'a', reason: expect.stringMatching(/not put back in 'todo'/) }]);
+  });
+
   it('a tie that was there before is given back as it was', async () => {
     const { tc, first } = await half({ profile: ranked, first: [edge('x', 'a', { order: 'V' }), edge('x', 'b', { order: 'V' })], second: [edge('y', 'a')] });
     await tc.deleteItem('a');
