@@ -3,6 +3,11 @@
   "version": "0.1.0",
   "license": "Apache-2.0",
   "description": "GroupStore for zodal-groups over an HTTP snapshot endpoint: revisioned PUTs, 409 conflicts, replay",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/i2mint/zodal-groups.git",
+    "directory": "packages/groups-store-http"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
