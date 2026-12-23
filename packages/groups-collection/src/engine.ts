@@ -16,7 +16,8 @@
  *    (and `expectedEpoch`). On `conflict` the space is reloaded, the delta rebuilt from the
  *    operation's intent and re-validated, and the write retried — up to `maxRetries` times. An item
  *    the fresh state refuses, or every item when retries run out, is **compensated**: its record
- *    write undone, its part of earlier spaces' writes inverted.
+ *    write undone, its part of earlier spaces' writes inverted (never what another writer did since:
+ *    `fitUndo`).
  * 5. **Embedded caches** take the delta for the items that made it.
  * 6. The **inverse** is split per item, so undoing has the same per-item semantics.
  *
@@ -25,9 +26,9 @@
  * writer can cause.
  */
 
-import { applyDelta, nodeId, type Edge, type EdgeDelta, type EdgeId, type GroupSpace, type Node, type Violation } from '@zodal/groups-core';
+import { applyDelta, edgesInto, nodeId, type Edge, type EdgeDelta, type EdgeId, type GroupSpace, type Node, type Violation } from '@zodal/groups-core';
 import type { DataProvider } from '@zodal/store';
-import { combine, isEmptyDelta, partition, sameData } from './delta.js';
+import { combine, fitUndo, isEmptyDelta, partition, sameData, type LeftOut } from './delta.js';
 import { commit, fieldGroups, isRecordEdge, loadStore, nextField, recordEdgeGroup, resyncEmbedded, type SpaceRuntime } from './spaces.js';
 import { readRecord } from './records.js';
 import type { CollectionInverse, Failure, ItemInverse, OperationResult, RecordOp } from './types.js';
@@ -257,9 +258,12 @@ export async function execute<T extends Record<string, unknown>>(
     return (id) => a.before.edges.get(id) ?? added.get(id);
   };
 
-  /** Undo in a store space: the delta is built on what the store holds, again after each conflict. */
-  const undo = async (rt: SpaceRuntime, makeDelta: () => EdgeDelta): Promise<boolean> => {
-    let delta = makeDelta();
+  /**
+   * Undo in a store space: the delta is built on what the store holds, again after each conflict.
+   * Answers what it left as another writer made it, or `undefined` when nothing could be undone.
+   */
+  const undo = async (rt: SpaceRuntime, makeDelta: () => ReturnType<typeof fitUndo>): Promise<LeftOut[] | undefined> => {
+    let { delta, leftOut } = makeDelta();
     /** Whether it can be undone in what the store holds now. An unreadable store: reported as not restored, and the rest of the compensation goes on. */
     const fits = async () => {
       try {
@@ -267,17 +271,17 @@ export async function execute<T extends Record<string, unknown>>(
       } catch {
         return false;
       }
-      delta = makeDelta();
-      return applyDelta(rt.current, delta).ok;
+      ({ delta, leftOut } = makeDelta());
+      return isEmptyDelta(delta) || applyDelta(rt.current, delta).ok;
     };
-    if (rt.stale && !(await fits())) return false;
+    if (rt.stale && !(await fits())) return undefined;
     for (let attempt = 0; ; attempt++) {
-      if (isEmptyDelta(delta)) return true;
+      if (isEmptyDelta(delta)) return leftOut;
       const out = await commit(rt, delta);
-      if (out.kind === 'ok') return true;
-      if (out.kind === 'io' || out.kind === 'unknown' || attempt >= ctx.maxRetries) return false;
+      if (out.kind === 'ok') return leftOut;
+      if (out.kind === 'io' || out.kind === 'unknown' || attempt >= ctx.maxRetries) return undefined;
       await backoff(ctx.retryDelayMs, attempt);
-      if (!(await fits())) return false;
+      if (!(await fits())) return undefined;
     }
   };
 
@@ -293,17 +297,28 @@ export async function execute<T extends Record<string, unknown>>(
     const us = entries.map(([u]) => u);
     const everything = groupLevel || units.every((u) => us.includes(u));
     const problems = new Map<Unit<T> | 'group', string>();
+    const problem = (of: Unit<T> | 'group', what: string): void => {
+      const known = problems.get(of);
+      if (!known?.includes(what)) problems.set(of, known ? `${known}; ${what}` : what);
+    };
     for (const a of [...applied].reverse()) {
       const parts = partition(a.inverse, edgeLookup(a), a.owners);
       const undoIds = (everything ? [...a.owners] : us.map((u) => u.id)).filter((id) => a.owners.has(id) && !a.compensated.has(id));
-      if (await undo(a.rt, () => combine(parts, undoIds, everything, a.rt.current))) {
-        for (const id of undoIds) a.compensated.add(id);
-        if (everything) applied.splice(applied.indexOf(a), 1);
-      } else {
-        const what = `its edges in space '${a.rt.name}' could not be restored`;
-        if (groupLevel) problems.set('group', what);
-        for (const u of us) problems.set(u, what);
+      const written = applyDelta(a.before, a.delta);
+      const left = written.ok ? written.value : a.before;
+      const gone = new Set(us.filter((u) => u.record?.op === 'create' && undoIds.includes(u.id)).map((u) => u.id));
+      const leftOut = await undo(a.rt, () => fitUndo(combine(parts, undoIds, everything, a.rt.current), { left, now: a.rt.current, gone }));
+      const everyone = [...us, ...(groupLevel ? (['group'] as const) : [])];
+      if (!leftOut) {
+        for (const of of everyone) problem(of, `its edges in space '${a.rt.name}' could not be restored`);
+        continue;
       }
+      for (const { id, reason } of leftOut) {
+        const owner = us.find((u) => u.id === id);
+        for (const of of owner ? [owner] : everyone) problem(of, `in space '${a.rt.name}', ${reason}`);
+      }
+      for (const id of undoIds) a.compensated.add(id);
+      if (everything) applied.splice(applied.indexOf(a), 1);
     }
     for (const u of us) {
       const undo = undoRecord.get(u);
@@ -311,11 +326,11 @@ export async function execute<T extends Record<string, unknown>>(
       try {
         await undo();
       } catch (e) {
-        problems.set(u, `its record could not be restored (${message(e)})`);
+        problem(u, `its record could not be restored (${message(e)})`);
       }
     }
-    const withProblem = (f: FailureInfo, problem: string | undefined): FailureInfo =>
-      problem ? { ...f, reason: `${f.reason} — and ${problem}`, inconsistent: true } : f;
+    const withProblem = (f: FailureInfo, what: string | undefined): FailureInfo =>
+      what ? { ...f, reason: `${f.reason} — and ${what}`, inconsistent: true } : f;
     for (const [u, f] of entries) dropOne(u, withProblem(f, problems.get(u)));
     if (groupLevel && groupFailure) failed.push({ id: plan.subject ?? '', ...withProblem(groupFailure, problems.get('group')) });
   };
@@ -440,7 +455,9 @@ export async function execute<T extends Record<string, unknown>>(
   for (const rt of plan.spaces) {
     if (nothingLeft()) break;
     let checked = validate(rt);
-    if (rt.mode === 'store' && (checked.all || checked.dropped.length)) {
+    // A record deleted here may be in a group since the last read: with nothing to write for it, no conflict would show that.
+    const mayHoldMore = (): boolean => units.some((u) => u.record?.op === 'delete' && !edgesInto(rt.current, nodeId(u.id)).length);
+    if (rt.mode === 'store' && (checked.all || checked.dropped.length || mayHoldMore())) {
       // The refusal may come from our last view of the store, not the store: look again before refusing.
       await loadStore(rt);
       checked = validate(rt);

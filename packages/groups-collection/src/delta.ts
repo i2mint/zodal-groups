@@ -12,7 +12,7 @@
  * group nodes, group-to-group edges, tombstones of emptied groups — is shared.
  */
 
-import { edgesInto, edgesOf, type Edge, type EdgeDelta, type EdgeId, type GroupSpace, type Node } from '@zodal/groups-core';
+import { edgesInto, edgesOf, type Edge, type EdgeDelta, type EdgeId, type GroupSpace, type Node, type NodeId } from '@zodal/groups-core';
 
 /** A delta split by owner. */
 export interface Partitioned {
@@ -110,6 +110,90 @@ export function pruneTombstones(space: GroupSpace, delta: EdgeDelta): EdgeDelta 
   const stillTouched = (id: Node['id']): boolean =>
     touchedByAdded.has(id) || [...edgesOf(space, id), ...edgesInto(space, id)].some((e) => !removed.has(e.id));
   return compact({ ...delta, removedNodes: delta.removedNodes.filter((n) => !stillTouched(n.id)) });
+}
+
+/**
+ * Leave out the memberships that are there already (someone put them back): re-adding one is a no-op, not a duplicate.
+ */
+export function alreadyThere(space: GroupSpace, delta: EdgeDelta): EdgeDelta {
+  const removing = new Set<string>(delta.removed ?? []);
+  const added = (delta.added ?? []).filter(
+    (e) =>
+      removing.has(e.id) ||
+      !(space.edges.has(e.id) || edgesInto(space, e.child).some((x) => !removing.has(x.id) && x.parent === e.parent && x.kind === e.kind)),
+  );
+  return added.length === (delta.added ?? []).length ? delta : compact({ ...delta, added });
+}
+
+/** What an undo leaves as it is, and whose it is (an item or a node). */
+export interface LeftOut {
+  readonly id: string;
+  readonly reason: string;
+}
+
+/**
+ * Fit the undo of a write to what the space holds `now`: it takes back what the write did, and nothing
+ * another writer did since. `left` is the space as the write left it; `gone` are the items that will
+ * have no record.
+ *
+ * - The ranks a write gave to other members of a group (they change no order) are taken back only when
+ *   nobody touched that group since: someone else's rank was chosen among them. One that the write changed or
+ *   took away is given back, unless that membership itself changed since.
+ * - A membership is not put back in a group that was deleted since, a node that changed since is neither
+ *   restored nor removed: `leftOut` says what was not restored.
+ * - An item that will have no record stays where the write did not put it: a membership may well be there before
+ *   its record is. `leftOut` names those that came since.
+ */
+export function fitUndo(
+  delta: EdgeDelta,
+  { left, now, gone }: { left: GroupSpace; now: GroupSpace; gone: ReadonlySet<string> },
+): { delta: EdgeDelta; leftOut: LeftOut[] } {
+  const leftOut: LeftOut[] = [];
+  const isAsLeft = (id: NodeId): boolean => sameData(now.nodes.get(id), left.nodes.get(id));
+
+  const touched = new Map<string, boolean>();
+  const isTouched = (group: NodeId): boolean => {
+    let answer = touched.get(group);
+    if (answer === undefined) {
+      const was = edgesOf(left, group);
+      answer = was.length !== edgesOf(now, group).length || was.some((e) => !sameData(now.edges.get(e.id), e));
+      touched.set(group, answer);
+    }
+    return answer;
+  };
+  const removing = new Set<string>(delta.removed ?? []);
+  const isChanged = (id: EdgeId): boolean => !sameData(now.edges.get(id), left.edges.get(id));
+  const keepsRank = new Set<string>(
+    (delta.added ?? []).filter((e) => removing.has(e.id) && (e.order === undefined ? isTouched(e.parent) : isChanged(e.id))).map((e) => e.id),
+  );
+
+  const addedNodes = (delta.addedNodes ?? []).filter((n) => {
+    const live = now.nodes.get(n.id);
+    if (live && !sameData(live, n)) leftOut.push({ id: n.id, reason: `'${n.id}' was created again by another writer, and is left as they made it` });
+    return !live;
+  });
+  const upsertNodes = (delta.upsertNodes ?? []).filter((n) => {
+    if (isAsLeft(n.id)) return true;
+    leftOut.push({ id: n.id, reason: `'${n.id}' was changed by another writer, and is left as they made it` });
+    return false;
+  });
+  const restored = new Set<string>([...addedNodes, ...upsertNodes].map((n) => n.id));
+  const added = (delta.added ?? []).filter((e) => {
+    if (keepsRank.has(e.id)) return false;
+    if (now.nodes.has(e.parent) || restored.has(e.parent)) return true;
+    leftOut.push({ id: e.child, reason: `it was not put back in '${e.parent}', which another writer deleted` });
+    return false;
+  });
+  const removed = (delta.removed ?? []).filter((id) => !keepsRank.has(id));
+  for (const id of gone) {
+    for (const e of edgesInto(now, id as NodeId)) {
+      if (!removing.has(e.id) && !left.edges.has(e.id)) leftOut.push({ id, reason: `it is still in '${e.parent}', by another writer's change` });
+    }
+  }
+  // Before the pruning: a tombstone of a node that is no longer as it was is someone else's node now.
+  const removedNodes = (delta.removedNodes ?? []).filter((n) => !now.nodes.has(n.id) || sameData(now.nodes.get(n.id), n));
+  const fitted = alreadyThere(now, compact({ added, removed, upsertNodes, addedNodes, removedNodes }));
+  return { delta: pruneTombstones(now, fitted), leftOut };
 }
 
 /** Deep equality for plain JSON-like data (node fields). */

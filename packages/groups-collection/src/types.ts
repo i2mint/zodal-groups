@@ -131,8 +131,8 @@ export interface Failure {
   readonly violations?: readonly Violation[];
   /**
    * The item's record and its edges could not be brought back into agreement: a write succeeded,
-   * a later one failed, and the compensation failed too. Rare (two failures in a row); the reason
-   * says which half is left over.
+   * a later one failed, and the compensation failed too, or left something as another writer had
+   * made it meanwhile (a group they deleted, say). Rare; the reason says what is left over.
    */
   readonly inconsistent?: true;
 }
