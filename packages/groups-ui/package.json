@@ -3,6 +3,11 @@
   "version": "0.2.1",
   "license": "Apache-2.0",
   "description": "Headless UI layer for zodal-groups: view descriptors, drag-intent model, renderer registry",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/i2mint/zodal-groups.git",
+    "directory": "packages/groups-ui"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",

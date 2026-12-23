@@ -3,6 +3,11 @@
   "version": "0.3.0",
   "license": "Apache-2.0",
   "description": "Zero-dependency vanilla HTML/JS renderers for zodal-groups: tree, Miller columns, breadcrumbs, facets, tag input",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/i2mint/zodal-groups.git",
+    "directory": "packages/groups-ui-vanilla"
+  },
   "type": "module",
   "main": "./dist/index.cjs",
   "module": "./dist/index.js",
