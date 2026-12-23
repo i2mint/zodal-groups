@@ -237,23 +237,29 @@ export function fitUndo(
     if (!base.ok || !doubtful.length) continue;
     const back: Edge[] = [];
     let space = base.value;
+    /** Those that are back and not in `space` yet: to put them there copies all of it. */
+    let waiting: Edge[] = [];
     const putBack = (edges: readonly Edge[]): void => {
-      const [refusal] = canApply(space, { added: edges });
-      const next = refusal ? undefined : applyDelta(space, { added: edges });
-      if (next?.ok) {
-        space = next.value;
+      const [refusal] = canApply(space, { added: [...waiting, ...edges] });
+      if (!refusal) {
+        waiting.push(...edges);
         back.push(...edges);
+        const next = waiting.length > MOST_WAITING ? applyDelta(space, { added: waiting }) : undefined;
+        if (next?.ok) [space, waiting] = [next.value, []];
       } else if (edges.length > 1) {
         const half = Math.ceil(edges.length / 2);
         putBack(edges.slice(0, half));
         putBack(edges.slice(half));
-      } else leftOut.push({ id: edges[0]!.child, reason: `it was not put back in '${edges[0]!.parent}': ${refusal?.message}` });
+      } else leftOut.push({ id: edges[0]!.child, reason: `it was not put back in '${edges[0]!.parent}': ${refusal.message}` });
     };
     putBack(doubtful);
     return { delta: pruneTombstones(now, compact({ ...fitted, added: [...others, ...back] })), leftOut };
   }
   return { delta: pruned, leftOut }; // not for a membership to put back: the caller reports it
 }
+
+/** How many memberships are tried together with the next before they are put in the space (see `fitUndo`). */
+const MOST_WAITING = 200;
 
 /**
  * `added`, with a new rank where its own is another member's by now (`isNewRank`): right beside it, before a member
@@ -299,9 +305,11 @@ function freshRanks(
       if (!lower.length) return after(ranks, next);
     }
   };
-  /** The rank right after `from`, or further down when there is no room. */
+  /** The rank right after `from`; when there is no room, right before it, or further down. */
   const after = (ranks: string[], from: string): string => {
     const higher = ranks.filter((r) => r > from).sort(compareOrder);
+    const beside = between(from, higher[0]) ?? between(ranks.filter((r) => r < from).sort(compareOrder).at(-1), from);
+    if (beside !== undefined) return beside;
     for (let at = from; ; at = higher.shift()!) {
       const rank = between(at, higher[0]);
       if (rank !== undefined) return rank;

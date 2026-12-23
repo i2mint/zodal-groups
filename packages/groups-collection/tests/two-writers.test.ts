@@ -423,7 +423,7 @@ describe('undoing a half-done operation: ranks, rules and groups that went (#97)
   });
 
   it('where no rank fits beside the member, the undo puts it as near as it can (#101)', async () => {
-    expect(await undone([edge('x', 'a', { order: 'V' })], { c: 'V0' }, [edge('x', 'd', { order: 'V' })])).toEqual(['d', 'c', 'a']);
+    expect(await undone([edge('x', 'a', { order: 'V' })], { c: 'V0' }, [edge('x', 'd', { order: 'V' })])).toEqual(['a', 'd', 'c']);
     expect(await undone([edge('x', 'a', { order: 'V' })], { c: '0' }, [edge('x', 'd', { order: 'k' })])).toEqual(['c', 'a', 'd']);
     expect(await undone([edge('x', 'a', { order: 'V' })], { c: 'A0' }, [edge('x', 'd', { order: 'A' })])).toEqual(['a', 'd', 'c']);
   });

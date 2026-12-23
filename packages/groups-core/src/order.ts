@@ -47,19 +47,20 @@ export function compareOrder(a: string | undefined, b: string | undefined): numb
  *   `orderBetween(a, b)`             → between them
  *
  * @throws if `before >= after` — a caller that passes an inverted pair has a bug upstream, and
- *   silently "fixing" it would produce a list that reorders itself unpredictably. Also if no rank fits:
- *   nothing sorts between `'V'` and `'V0'`. No rank made here ends in `0`; one from elsewhere may.
+ *   silently "fixing" it would produce a list that reorders itself unpredictably. Also if no rank of
+ *   these characters fits: none sorts between `'V'` and `'V0'`. Between ranks made here one always does.
  */
 export function orderBetween(before?: string, after?: string): string {
-  const fits = (rank: string): boolean => (before === undefined || before < rank) && (after === undefined || rank < after);
+  const fits = (rank: string): boolean => rank !== '' && (before === undefined || before < rank) && (after === undefined || rank < after);
   if (before !== undefined && after !== undefined && before >= after) {
     throw new Error(`orderBetween: '${before}' is not before '${after}'.`);
   }
 
   // A rank from elsewhere may end in `0`, or hold other characters than ours: then the midpoint can be off.
-  const rank = [midpoint(before, after), `${before ?? ''}${MIDDLE}`].find(fits);
+  const lowest = before ?? '';
+  const rank = [midpoint(before, after), `${lowest}${MIDDLE}`, `${lowest}${MIN}${MIDDLE}`, after?.slice(0, -1) ?? ''].find(fits);
   if (rank === undefined) {
-    throw new Error(`orderBetween: no rank fits between '${before ?? ''}' and '${after}'; give '${after}' another rank first.`);
+    throw new Error(`orderBetween: no rank fits between '${lowest}' and '${after}': move the member with the rank '${after}' first.`);
   }
   return rank;
 }
