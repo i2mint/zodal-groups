@@ -37,7 +37,7 @@ import type { DataProvider } from '@zodal/store';
 import { createCommands, operations } from './commands.js';
 import { readAll } from './records.js';
 import { canPushFilter, filterProblem, localFilter } from './rule.js';
-import { combine, concatDeltas, partition } from './delta.js';
+import { alreadyThere, combine, concatDeltas, partition } from './delta.js';
 import { emptyInverse, execute, PENDING_ID, type EngineContext, type Plan, type Unit } from './engine.js';
 import {
   createSpaceRuntime,
@@ -817,6 +817,8 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
         // Undoing a create deletes the record: every membership it has NOW goes with it (as deleteItem
         // does), not only those the create made — or a later tag would outlive its record.
         const deleting = live.filter((id) => records.get(id)?.op === 'delete');
+        // (Embedded spaces decide this by the field check instead: their edge ids are derived from the
+        // record, so "already there" is a change someone else made.)
         if (!deleting.length) return rt.mode === 'store' ? alreadyThere(space, delta) : delta;
         const already = new Set<string>(delta.removed ?? []);
         const merged = concatDeltas([delta, ...deleting.map((id) => dropItemDelta(rt, space, id, already))]);
@@ -825,21 +827,6 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
         return { ...merged, ...(tombstones.size ? { removedNodes: [...tombstones.values()] } : {}) };
       },
     };
-  }
-
-  /**
-   * A store revert re-adding a membership that is already there (someone put it back) is a no-op,
-   * not a duplicate. (Embedded spaces decide this by the field check instead: their edge ids are
-   * derived from the record, so "already there" is a change someone else made.)
-   */
-  function alreadyThere(space: GroupSpace, delta: EdgeDelta): EdgeDelta {
-    const removing = new Set<string>(delta.removed ?? []);
-    const added = (delta.added ?? []).filter(
-      (e) =>
-        removing.has(e.id) ||
-        !(space.edges.has(e.id) || edgesInto(space, e.child).some((x) => !removing.has(x.id) && x.parent === e.parent && x.kind === e.kind)),
-    );
-    return added.length === (delta.added ?? []).length ? delta : concatDeltas([{ ...delta, added }]);
   }
 
   const commands = createCommands(tc, { namespace: options.commandNamespace ?? 'groups' });
