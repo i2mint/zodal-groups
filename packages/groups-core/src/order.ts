@@ -48,8 +48,9 @@ export function compareOrder(a: string | undefined, b: string | undefined): numb
  *
  * @throws if `before >= after` — a caller that passes an inverted pair has a bug upstream, and
  *   silently "fixing" it would produce a list that reorders itself unpredictably. Also if no rank of
- *   these characters fits: none sorts between `'V'` and `'V0'`. In a list with ranks made here only, one always
- *   does; next to one from elsewhere that ends in `0` it may not.
+ *   these characters fits: none sorts between `'V'` and `'V0'`. Where no rank came from elsewhere, one always does;
+ *   a rank from elsewhere (one that ends in `0`, or holds a character before `0`), or one made next to it, may
+ *   leave no room.
  */
 export function orderBetween(before?: string, after?: string): string {
   const fits = (rank: string): boolean => rank !== '' && (before === undefined || before < rank) && (after === undefined || rank < after);
