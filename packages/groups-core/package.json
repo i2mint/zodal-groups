@@ -1,6 +1,6 @@
 {
   "name": "@zodal/groups-core",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "license": "Apache-2.0",
   "description": "Canonical membership model, constraint profiles, closure, and projections for polyhierarchical grouping",
   "repository": {
