@@ -133,6 +133,30 @@ describe('ordering — a rank lives on the edge, so an item in 3 groups has 3 ra
     expect(() => orderBetween('b', 'a')).toThrow();
   });
 
+  it('refuses a pair with no rank between them, and only that (#101)', () => {
+    expect(() => orderBetween('V', 'V0')).toThrow(/no rank fits/);
+    expect(() => orderBetween('1', '1.')).toThrow(/no rank fits/);
+    expect([orderBetween('A', 'A00'), orderBetween('1', '1.5'), orderBetween(undefined, '-1')]).toEqual(['A0', '1.', '-']);
+    expect(() => orderBetween(undefined, '0')).toThrow(/no rank fits/);
+    // Not half a character: a store that writes UTF-8 would read another rank back.
+    expect([orderBetween(undefined, '-😀'), orderBetween('A', 'A-😀')]).toEqual(['-', 'A-']);
+    // Every rank of up to four of these characters: ours, with `0` at the end too, and some from elsewhere, before and after `0`.
+    const all = [''];
+    for (let i = 0; all[i]!.length < 4; i++) for (const c of '01Vz~é.- :') all.push(all[i]! + c);
+    const pick = (n: number): string => all[(n * 7919) % all.length]!;
+    for (let n = 1; n < 20_000; n++) {
+      const [before, after] = [pick(n), pick(n * 31 + 7)].sort(compareOrder) as [string, string];
+      if (before === after) continue;
+      const isRoom = !(after.slice(0, -1) === before && after.at(-1)! <= '0');
+      if (!isRoom) expect(() => orderBetween(before || undefined, after), `${before} | ${after}`).toThrow();
+      else {
+        const rank = orderBetween(before || undefined, after);
+        expect(before < rank && rank < after, `${before} < ${rank} < ${after}`).toBe(true);
+      }
+      expect(orderBetween(after, undefined) > after, after).toBe(true);
+    }
+  });
+
   it('compares by byte order, not locale — the quiet corruption bug', () => {
     // 'B' < 'a' by code unit, but localeCompare says otherwise in most locales.
     expect(compareOrder('B', 'a')).toBe(-1);
