@@ -152,6 +152,12 @@ export async function execute<T extends Record<string, unknown>>(
     if (groupLevel) failed.push({ id: plan.subject ?? '', ...f });
   };
 
+  const notFound = (id: string): FailureInfo => ({ code: 'notFound', reason: `No record '${id}'.` });
+  const unread = (id: string, error: unknown): FailureInfo => ({
+    code: 'recordRead',
+    reason: `Record '${id}' could not be read (${message(error)}); nothing was written.`,
+  });
+
   // ── validation: a pure dry run on the current space ──────────────────────
   const expectViolations = (rt: SpaceRuntime): Violation[] =>
     (plan.expect?.[rt.name] ?? [])
@@ -337,6 +343,20 @@ export async function execute<T extends Record<string, unknown>>(
   const abandonAll = (f: FailureInfo): Promise<void> => abandon(units.map((u) => [u, f] as const), f);
 
   /**
+   * After `u`'s record was deleted: is a record that stands with it (the one it was merged into) gone too? Another
+   * writer may be merging that one away. Each deletes first and looks then, so of two that cross at least one sees it.
+   * A read that fails says nothing: the merge goes on, since undoing it would need the same provider.
+   */
+  const survivorGone = async (u: Unit<T>): Promise<FailureInfo | undefined> => {
+    for (const o of linked(u)) {
+      if (!o.record && 'missing' in (await readRecord(ctx, o.id))) {
+        return { code: 'conflict', reason: `Another writer deleted record '${o.id}' meanwhile, so '${u.id}' was not deleted either.` };
+      }
+    }
+    return undefined;
+  };
+
+  /**
    * One unit's record write. A provider may write and THEN throw (a timeout on the response), so a
    * throw is never taken to mean "nothing happened": the record is read back, and the write counts
    * as done if its change is there, as failed if the record is as before, and as an unknown outcome
@@ -373,7 +393,22 @@ export async function execute<T extends Record<string, unknown>>(
     }
 
     if (u.record?.op === 'delete') {
-      const prev = before.get(u.id)!;
+      // Read again right before it goes: this is what an undo gives back.
+      const last = await readRecord(ctx, u.id);
+      if ('error' in last) return unread(u.id, last.error);
+      if ('missing' in last) {
+        // Deleted, or merged into the same record: then its groups there are theirs too, and are not taken out again.
+        const kept = linked(u).filter((o) => undoRecord.delete(o));
+        if (!kept.length) return notFound(u.id);
+        return { code: 'notFound', reason: `Another writer deleted record '${u.id}' meanwhile; '${kept[0]!.id}' keeps the groups it was given from it, since they may have merged the two as well.`, inconsistent: true };
+      }
+      const changed = plan.spaces.filter((rt) => rt.mode === 'embedded' && !sameGroups(before.get(u.id)![rt.field!], last.record[rt.field!]));
+      if (changed.length && linked(u).length) {
+        return { code: 'conflict', reason: `Another writer changed the '${changed[0]!.field}' field of record '${u.id}' meanwhile; it was not deleted. Re-read and retry.` };
+      }
+      const prev = last.record;
+      before.set(u.id, prev);
+      for (const rt of changed) resyncEmbedded(rt, new Map([[u.id, prev as Record<string, unknown>]]));
       try {
         await ctx.provider.delete(u.id);
       } catch (e) {
@@ -387,7 +422,7 @@ export async function execute<T extends Record<string, unknown>>(
         await ctx.provider.create(prev);
         ctx.recordIds.add(u.id);
       });
-      return true;
+      return (await survivorGone(u)) ?? true;
     }
 
     if (!written) return true;
@@ -433,11 +468,6 @@ export async function execute<T extends Record<string, unknown>>(
     };
   };
 
-  const unread = (id: string, error: unknown): FailureInfo => ({
-    code: 'recordRead',
-    reason: `Record '${id}' could not be read (${message(error)}); nothing was written.`,
-  });
-
   // 1. read ─────────────────────────────────────────────────────────────────
   for (const u of [...units]) {
     if (u.record?.op === 'create') {
@@ -451,7 +481,7 @@ export async function execute<T extends Record<string, unknown>>(
     }
     const found = await readRecord(ctx, u.id);
     if ('record' in found) before.set(u.id, found.record);
-    else drop(u, 'missing' in found ? { code: 'notFound', reason: `No record '${u.id}'.` } : unread(u.id, found.error));
+    else drop(u, 'missing' in found ? notFound(u.id) : unread(u.id, found.error));
   }
   if (before.size) {
     for (const rt of plan.spaces) if (rt.mode === 'embedded') resyncEmbedded(rt, before as Map<string, Record<string, unknown>>);
@@ -541,6 +571,12 @@ export async function execute<T extends Record<string, unknown>>(
       }
       if (dropped.length) await abandon(dropped);
     }
+  }
+
+  // Memberships were written for a record that another writer may have deleted since.
+  for (const u of applied.length ? units.filter((x) => x.record?.op === 'delete') : []) {
+    const gone = await survivorGone(u);
+    if (gone) await abandon([[u, gone]]);
   }
 
   // 5. embedded caches ──────────────────────────────────────────────────────
