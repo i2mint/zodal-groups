@@ -40,7 +40,7 @@
   },
   "peerDependencies": {
     "@zodal/core": "^0.2.0 || ^0.3.0",
-    "@zodal/groups-core": "^0.2.0",
+    "@zodal/groups-core": "^0.2.1",
     "@zodal/store": "^0.2.0 || ^0.3.0",
     "zod": ">=4.1.13"
   },
