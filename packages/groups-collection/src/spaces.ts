@@ -132,6 +132,8 @@ export interface SpaceRuntime {
   current: GroupSpace;
   /** `current` may be behind (a cache that could not follow a write, a store that could not be read): load before the next operation. */
   stale: boolean;
+  /** Store: `current` was read during the operation that runs, so reading it again would tell nothing new. */
+  justRead: boolean;
   /** Mint the id of a new membership edge `parent ⊃ child`. */
   mintEdge(parent: string, child: string, kind?: EdgeKind): Edge;
   /** Store: the epoch learned from the last apply (unknown right after a load). */
@@ -167,6 +169,7 @@ export function createSpaceRuntime(name: string, config: SpaceConfig): SpaceRunt
       ]),
       current: fromSnapshot({ nodes: [], edges: [] }, { profile }),
       stale: true,
+      justRead: false,
       epoch: undefined,
       mintEdge: (parent, child, kind = 'contains') => ({
         id: recordEdgeId(parent, child),
@@ -202,6 +205,7 @@ export function createSpaceRuntime(name: string, config: SpaceConfig): SpaceRunt
     vocabularyNodes: new Set(),
     current: fromSnapshot({ nodes: [], edges: [] }, { profile: store.profile }),
     stale: true,
+    justRead: false,
     epoch: undefined,
     mintEdge: (parent, child, kind = 'contains') => ({
       id: uniqueEdgeId(parent, child),
@@ -275,6 +279,7 @@ export async function loadStore(rt: SpaceRuntime): Promise<void> {
     rt.epoch = undefined;
   }
   rt.stale = false;
+  rt.justRead = true;
 }
 
 /**

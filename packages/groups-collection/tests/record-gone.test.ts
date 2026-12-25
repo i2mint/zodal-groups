@@ -147,6 +147,30 @@ describe('two merges that cross', () => {
     expect((await inner.getList({})).data.map((x) => [x.id, x.tags])).toEqual(expect.arrayContaining([['a', ['x']], ['b', isRenamed ? ['z', 'n'] : ['z']]]));
   });
 
+  it('the store cannot be read when the first one looks: undone, and it says that it could not be', async () => {
+    const store = createMemoryGroupStore({ profile: 'polyhierarchy', edges: [edge('x', 'a')] });
+    const inner = createInMemoryProvider<Item>(records());
+    let isDown = false;
+    const down: GroupStore = {
+      profile: store.profile,
+      load: async () => { if (isDown) throw new Error('offline'); return store.load(); },
+      getCapabilities: () => store.getCapabilities(),
+      apply: async (...args) => { if (isDown) throw new Error('offline'); const written = await store.apply(...args); await inner.delete('b'); isDown = true; return written; },
+    };
+    const r = await tab(inner, down).mergeItems('a', 'b');
+    expect(r.failed.map((f) => [f.code, f.inconsistent])).toEqual([['conflict', true], ['conflict', true]]);
+    expect(await idsIn(inner)).toEqual(['a', 'c', 'd']);
+  });
+
+  it('two into the same one, of which the other loses a tag of this one: said, for its undo takes out one they rely on', async () => {
+    const inner = createInMemoryProvider<Item>([{ id: 'a', title: 'a', tags: ['x', 'y'] }, { id: 'b', title: 'b' }]);
+    // Theirs, of a record with `x`, was written over ours.
+    const provider = afterDelete(inner, () => inner.update('b', { tags: ['x'] }));
+    const r = await tags(provider).mergeItems('a', 'b');
+    expect(r.failed.map((f) => f.code)).toEqual(['conflict', 'conflict']);
+    expect(r.failed.map((f) => (f.inconsistent ? f.reason : '')).join()).toMatch(/'y'.*'x'/);
+  });
+
   it('a redo of a merge that moved no group: the one that stays has to be there still', async () => {
     const inner = createInMemoryProvider<Item>(records());
     const tc = tags(inner);
@@ -223,7 +247,7 @@ describe('a record changed right before it is deleted', () => {
     const first = createMemoryGroupStore({ profile: 'polyhierarchy' });
     let isArmed = false;
     // An item in no group: the store is read again before the record is deleted, and that takes a while.
-    const slow: GroupStore = { profile: first.profile, getCapabilities: () => first.getCapabilities(), apply: (...args) => first.apply(...args), load: async () => { if (isArmed) await inner.update('a', { title: 'Theirs' }); return first.load(); } };
+    const slow: GroupStore = { profile: first.profile, getCapabilities: () => first.getCapabilities(), apply: (...args) => first.apply(...args), load: async () => { if (isArmed) { isArmed = false; await inner.update('a', { title: 'Theirs' }); } return first.load(); } };
     const tc = defineTaggedCollection<Item>({ provider: inner, spaces: { first: { edges: slow }, second: { edges: failing([edge('q', 'a')]) } }, retryDelayMs: 0 });
     await tc.load();
     isArmed = true;

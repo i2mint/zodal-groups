@@ -76,17 +76,17 @@ describe('a record is deleted while another writer puts it in a group (#93)', ()
     expect((await tc.deleteItem('a')).ok).toBe(true);
   });
 
-  it('an operation that deletes no record reads the store no more than before', async () => {
+  it('an operation that has something to write does not read the store first', async () => {
     let loads = 0;
     const store = onLoad(createMemoryGroupStore({ profile: 'polyhierarchy', edges: [edge('x', 'a')] }), () => { loads += 1; });
     const tc = defineTaggedCollection<Item>({ provider: createInMemoryProvider(items()), spaces: { groups: { edges: store } } });
     await tc.load();
     const before = loads;
     expect(before).toBeGreaterThan(0);
-    expect((await tc.tag(['a'], 'x')).ok).toBe(true);
+    expect((await tc.tag(['c'], 'x')).ok).toBe(true);
     expect(loads).toBe(before);
-    expect((await tc.deleteItem('b')).ok).toBe(true); // in no group: that is asked of the store, once
-    expect(loads).toBe(before + 1);
+    expect((await tc.deleteItem('b')).ok).toBe(true); // in no group: that is asked of the store before its record is deleted, and after
+    expect(loads).toBe(before + 2);
   });
 });
 

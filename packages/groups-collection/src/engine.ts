@@ -31,7 +31,7 @@ import type { DataProvider } from '@zodal/store';
 import { combine, fitUndo, isEmptyDelta, partition, sameData, type LeftOut } from './delta.js';
 import { commit, fieldGroups, isRecordEdge, loadStore, nextField, recordEdgeGroup, resyncEmbedded, type FieldOrder, type SpaceRuntime } from './spaces.js';
 import { readRecord } from './records.js';
-import type { CollectionInverse, Failure, ItemInverse, OperationResult, RecordOp } from './types.js';
+import type { CollectionInverse, Failure, FailureCode, ItemInverse, OperationResult, RecordOp } from './types.js';
 
 /** One item of an operation. `id` is replaced by the provider's id after a create without one. */
 export interface Unit<T> {
@@ -51,7 +51,8 @@ export interface Plan<T> {
   readonly spaces: readonly SpaceRuntime[];
   /**
    * The delta for `ids` (a subset of the units' ids) against `current`. Called again after a
-   * conflict, so it must compute from the operation's intent, not from a snapshot.
+   * conflict, so it must compute from the operation's intent, not from a snapshot. Throws a `Refusal`
+   * where the operation cannot be done at all.
    */
   readonly build: (rt: SpaceRuntime, current: GroupSpace, ids: readonly string[]) => EdgeDelta;
   /** Per space, nodes that must still look like this (a revert never overwrites a newer change). */
@@ -101,6 +102,13 @@ interface Applied {
 export const PENDING_ID = '\u0000pending:';
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** Thrown by a builder: the operation makes no sense in this view of the space (its group is gone, say). */
+export class Refusal extends Error {
+  constructor(readonly code: FailureCode, reason: string, readonly id: string) {
+    super(reason);
+  }
+}
 
 export const emptyInverse = <T>(): CollectionInverse<T> => ({ items: [], shared: {}, expect: {} });
 
@@ -199,11 +207,12 @@ export async function execute<T extends Record<string, unknown>>(
     return out;
   };
 
-  /** `plan.build`, with a throw (e.g. ranks that tie in foreign data) turned into a failure. */
+  /** `plan.build`, with a throw (a `Refusal`, or e.g. ranks that tie in foreign data) turned into a failure. */
   const build = (rt: SpaceRuntime, ids: readonly string[]): { delta: EdgeDelta } | { error: FailureInfo } => {
     try {
       return { delta: plan.build(rt, rt.current, ids) };
     } catch (e) {
+      if (e instanceof Refusal) return { error: { code: e.code, reason: e.message } };
       return { error: { code: 'violation', reason: `Space '${rt.name}': ${message(e)}` } };
     }
   };
@@ -224,8 +233,11 @@ export async function execute<T extends Record<string, unknown>>(
       ];
     });
 
-  /** Which items `rt`'s current space refuses: per item, or all of them. Does not mutate `units`. */
-  const validate = (rt: SpaceRuntime): { dropped: Array<[Unit<T>, FailureInfo]>; all?: FailureInfo } => {
+  /**
+   * Which items `rt`'s current space refuses: per item, or all of them; and whether there is `nothing` to
+   * write for the others. Does not mutate `units`.
+   */
+  const validate = (rt: SpaceRuntime): { dropped: Array<[Unit<T>, FailureInfo]>; all?: FailureInfo; nothing?: boolean } => {
     let live = [...units];
     const dropped: Array<[Unit<T>, FailureInfo]> = [];
     for (;;) {
@@ -240,7 +252,7 @@ export async function execute<T extends Record<string, unknown>>(
         ...(dry && !dry.ok ? dry.violations : []),
       ];
       const stale = expectViolations(rt);
-      if (!owned.length && !stale.length) return { dropped };
+      if (!owned.length && !stale.length) return { dropped, nothing: !dry };
       const byId = new Map(live.map((u) => [u.id, u]));
       const perUnit = new Map<Unit<T>, Violation[]>();
       const rest: Violation[] = [...stale];
@@ -379,7 +391,7 @@ export async function execute<T extends Record<string, unknown>>(
       }
       const left = given.filter((g) => g.rt.current.edges.has(g.id));
       if (left.length === given.length) return survivorGone(u, o);
-      if (left.length) return { ...survivorGone(u, o), reason: `${survivorGone(u, o).reason} Some of the groups it was to give have gone where that writer put them.`, inconsistent: true };
+      if (left.length) return { ...survivorGone(u, o), reason: `${survivorGone(u, o).reason} Some of the groups it was to give may have gone where that writer put them.`, inconsistent: true };
     }
     return undefined;
   };
@@ -521,10 +533,12 @@ export async function execute<T extends Record<string, unknown>>(
   for (const rt of plan.spaces) {
     if (nothingLeft()) break;
     let checked = validate(rt);
-    // A record deleted here may be in a group since the last read: with nothing to write for it, no conflict would show that.
-    const mayHoldMore = (): boolean => units.some((u) => u.record?.op === 'delete' && !edgesInto(rt.current, nodeId(u.id)).length);
-    if (rt.mode === 'store' && (checked.all || checked.dropped.length || mayHoldMore())) {
-      // The refusal may come from our last view of the store, not the store: look again before refusing.
+    // The refusal may come from our last view of the store, not the store. So may "nothing to do": with nothing
+    // written, no conflict would show what another writer did since. Look again before answering either.
+    // A record that is to be deleted was read after the store, also when this operation read it: they may have come between.
+    const isAboutNothing = groupLevel && plan.subject === undefined;
+    const isOld = !rt.justRead || units.some((u) => u.record?.op === 'delete');
+    if (rt.mode === 'store' && isOld && !isAboutNothing && (checked.all || checked.dropped.length || checked.nothing)) {
       await loadStore(rt);
       checked = validate(rt);
     }
@@ -546,8 +560,22 @@ export async function execute<T extends Record<string, unknown>>(
   }
 
   // 4. store writes, retried on conflict ────────────────────────────────────
+  /** Read the space again and validate the operation on it; false when that ends the operation. */
+  const lookAgain = async (rt: SpaceRuntime, unread: (e: unknown) => FailureInfo): Promise<boolean> => {
+    try {
+      await loadStore(rt);
+    } catch (e) {
+      await abandonAll(unread(e));
+      return false;
+    }
+    const { dropped, all } = validate(rt);
+    if (all) await abandonAll(all);
+    else if (dropped.length) await abandon(dropped);
+    return !all;
+  };
   for (const rt of plan.spaces) {
     if (rt.mode !== 'store') continue;
+    let hasLooked = false;
     for (let retries = 0; !nothingLeft(); ) {
       const built = build(rt, ids());
       if ('error' in built) {
@@ -555,7 +583,13 @@ export async function execute<T extends Record<string, unknown>>(
         break;
       }
       const delta = built.delta;
-      if (isEmptyDelta(delta)) break;
+      if (isEmptyDelta(delta)) {
+        // No write, so no conflict that shows what another writer gave a record until it was deleted: look once more.
+        if (hasLooked || !units.some((u) => u.record?.op === 'delete')) break;
+        hasLooked = true;
+        if (await lookAgain(rt, (e) => ({ code: 'storeWrite', reason: `Space '${rt.name}': reading it again after the delete failed: ${message(e)}` }))) continue;
+        break;
+      }
       const out = await commit(rt, delta);
       if (out.kind === 'ok') {
         applied.push({ rt, delta, inverse: out.inverse, before: out.before, owners: new Set(ids()), compensated: new Set() });
@@ -583,23 +617,13 @@ export async function execute<T extends Record<string, unknown>>(
       }
       // Someone else wrote: back off, rebuild from the operation's intent on the fresh state, re-validate.
       await backoff(ctx.retryDelayMs, retries - 1);
-      try {
-        await loadStore(rt);
-      } catch (e) {
-        const refusal = out.kind === 'conflict' ? 'another writer changed the store' : `the store refused the write (${violationFailure(out.violations).reason})`;
-        await abandonAll({
-          code: 'storeWrite',
-          reason: `Space '${rt.name}': ${refusal}, and reading it again to retry failed: ${message(e)}`,
-          violations: out.violations,
-        });
-        break;
-      }
-      const { dropped, all } = validate(rt);
-      if (all) {
-        await abandonAll(all);
-        break;
-      }
-      if (dropped.length) await abandon(dropped);
+      const refusal = out.kind === 'conflict' ? 'another writer changed the store' : `the store refused the write (${violationFailure(out.violations).reason})`;
+      const unread = (e: unknown): FailureInfo => ({
+        code: 'storeWrite',
+        reason: `Space '${rt.name}': ${refusal}, and reading it again to retry failed: ${message(e)}`,
+        violations: out.violations,
+      });
+      if (!(await lookAgain(rt, unread))) break;
     }
   }
 
@@ -709,13 +733,16 @@ function fieldRestore(written: FieldWrite, prev: Readonly<Record<string, unknown
 
 /**
  * Whether another writer may have moved on what `written` put in the record as it is `now` (they renamed or merged the
- * group): a group it put in is gone, and there is one it knows nothing of. The undo cannot tell that one from their own.
+ * group), or wrote over it: a group it put in is gone, and there is one it knows nothing of, or another one it put in.
+ * The undo cannot tell the first from their own; and the second, which it takes out, they may have put in too.
  */
 function movedOn(written: FieldWrite, prev: Readonly<Record<string, unknown>>, now: Readonly<Record<string, unknown>>): string | undefined {
   for (const { field, join } of written.checks) {
     const [had, has] = [new Set(fieldGroups(prev[field])), new Set(fieldGroups(now[field]))];
     const gone = join.filter((g) => !had.has(g) && !has.has(g));
     const theirs = [...has].filter((g) => !had.has(g) && !join.includes(g));
+    const ours = join.filter((g) => !had.has(g) && has.has(g));
+    if (gone.length && !theirs.length && ours.length) return `another writer took '${gone.join("', '")}' out of its '${field}' field, and may have put in '${ours.join("', '")}', which this took out: check whether that belongs there`;
     if (gone.length && theirs.length) return `another writer took '${gone.join("', '")}' out of its '${field}' field and put in '${theirs.join("', '")}': check whether that belongs there`;
   }
   return undefined;
