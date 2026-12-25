@@ -143,6 +143,8 @@ export interface LeftOut {
  *   restored nor removed: `leftOut` says what was not restored.
  * - An item that will have no record stays where the write did not put it: a membership may well be there before
  *   its record is. `leftOut` names those that came since.
+ * - A membership that is taken back may be all that is left of one the item had before, in a group that was merged
+ *   into this one since: `leftOut` says so.
  * - A membership the space now refuses (it would close a cycle, or break a family's rule) is left out, and the
  *   others are put back.
  * - A rank that another member was given since is given anew, right beside theirs. A tie that was there before stays.
@@ -210,6 +212,31 @@ export function fitUndo(
     for (const other of edgesInto(now, e.child)) {
       if (left.edges.has(other.id)) continue;
       leftOut.push({ id: e.child, reason: `it is now in '${other.parent}', by another writer's change, and '${e.parent}', where this write put it, is gone: check whether it belongs there` });
+    }
+  }
+  // Taken out again, and a group it was in before is gone: where that one was merged into this one, the item's own
+  // membership went into the one this write gave it.
+  const back = new Set<string>((delta.added ?? []).map((e) => e.id));
+  const isOnlyRemoved = (id: string): boolean => removing.has(id) && !back.has(id);
+  const mergedInto = new Map<string, boolean>();
+  /** Those of its members that were not in `into` tell a merge from a deletion. Without any it cannot be told: then it may be one. */
+  const mayBeMerged = (group: NodeId, into: NodeId): boolean => {
+    const key = `${group}\u0000${into}`;
+    let answer = mergedInto.get(key);
+    if (answer === undefined) {
+      const [was, is] = [left, now].map((space) => new Set(edgesOf(space, into).map((e) => e.child)));
+      const others = edgesOf(left, group).filter((e) => !was!.has(e.child));
+      answer = !others.length || others.some((e) => is!.has(e.child));
+      mergedInto.set(key, answer);
+    }
+    return answer;
+  };
+  for (const id of removed) {
+    const e = left.edges.get(id);
+    if (!e || back.has(id) || !now.edges.has(id) || gone.has(e.child)) continue;
+    for (const { id: own, parent } of edgesInto(left, e.child)) {
+      if (parent === e.parent || isOnlyRemoved(own) || now.nodes.has(parent) || !mayBeMerged(parent, e.parent)) continue;
+      leftOut.push({ id: e.child, reason: `it was in '${parent}', which another writer deleted, or merged into '${e.parent}': check whether it belongs there` });
     }
   }
   // Before the pruning: a tombstone of a node that is no longer as it was is someone else's node now.

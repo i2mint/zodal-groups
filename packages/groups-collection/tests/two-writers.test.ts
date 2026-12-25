@@ -489,6 +489,58 @@ describe('undoing a half-done operation: ranks, rules and groups that went (#97)
     expect(r.failed.find((f) => f.id === 'd')).toMatchObject({ inconsistent: true, reason: expect.stringMatching(/now in 'w'.*'x'.* is gone/) });
   });
 
+  it('an item whose own group was merged into the one this write put it in is said to be out of both', async () => {
+    const { tc, first } = await half({
+      first: [edge('y', 'a'), edge('old', 'c'), edge('old', 'd')],
+      second: [edge('q', 'a')],
+      meanwhile: async (s) => { expect((await (await elsewhere(s)).mergeGroups('old', 'y')).ok).toBe(true); },
+    });
+    const r = await tc.mergeItems('a', 'd');
+    expect(await groupsIn(first, 'd')).toEqual([]);
+    expect(r.failed.find((f) => f.id === 'd')).toMatchObject({ inconsistent: true, reason: expect.stringMatching(/was in 'old'.*'y'/) });
+  });
+
+  type Edges = ReturnType<typeof edge>[];
+  /** `mergeItems('a', 'd')` undone, after they merged `old` into `y`, or deleted it: what is said of `old`. */
+  const saidOfOld = async (first: Edges, how: 'merge' | 'delete', profile: 'polyhierarchy' | typeof ranked = 'polyhierarchy') => {
+    const { tc, first: store } = await half({ profile, first, second: [edge('q', 'a')], meanwhile: async (s) => {
+      const other = await elsewhere(s);
+      expect((await (how === 'merge' ? other.mergeGroups('old', 'y') : other.deleteGroup('old'))).ok).toBe(true);
+    } });
+    const r = await tc.mergeItems('a', 'd');
+    expect(r.ok).toBe(false);
+    return { said: r.failed.filter((f) => /was in 'old'/.test(f.reason)).map((f) => f.id), d: await groupsIn(store, 'd') };
+  };
+
+  it('nor is one that only this write had put in that group', async () => {
+    for (const how of ['merge', 'delete'] as const) {
+      expect(await saidOfOld([edge('y', 'a'), edge('old', 'a'), edge('old', 'c')], how)).toEqual({ said: [], d: [] });
+    }
+  });
+
+  it('nor a member that was given a rank, and stays where it is', async () => {
+    const both = ['y', 'old'].flatMap((g) => ['b', 'c'].map((id) => edge(g, id)));
+    expect((await saidOfOld([edge('y', 'a'), edge('old', 'a'), ...both], 'delete', ranked)).said).toEqual([]);
+  });
+
+  it('a member of both groups says nothing of a merge; the only member is said, for it cannot be told', async () => {
+    const own = [edge('y', 'a'), edge('old', 'd')];
+    expect((await saidOfOld([...own, edge('old', 'c'), edge('old', 'b'), edge('y', 'b')], 'delete')).said).toEqual([]);
+    expect((await saidOfOld([...own, edge('old', 'c'), edge('old', 'b'), edge('y', 'b')], 'merge')).said).toEqual(['d']);
+    expect((await saidOfOld(own, 'delete')).said).toEqual(['d']);
+  });
+
+  it('an item whose own group was deleted, not merged, is no trouble', async () => {
+    const { tc, first } = await half({
+      first: [edge('y', 'a'), edge('old', 'c'), edge('old', 'd')],
+      second: [edge('q', 'a')],
+      meanwhile: async (s) => { expect((await (await elsewhere(s)).deleteGroup('old')).ok).toBe(true); },
+    });
+    const r = await tc.mergeItems('a', 'd');
+    expect(await groupsIn(first, 'd')).toEqual([]);
+    expect(r.failed.some((f) => f.inconsistent)).toBe(false);
+  });
+
   it('a create whose group was renamed says so once', async () => {
     const { tc } = await half({
       first: [edge('x', 'b')],
