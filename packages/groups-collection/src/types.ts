@@ -181,7 +181,10 @@ export interface CollectionInverse<T> {
    * them. `revert` refuses (`conflict`) to restore one that was removed or changed since.
    */
   readonly expectEdges?: Readonly<Record<string, readonly Edge[]>>;
-  /** Ids of items that are undone together or not at all (the two records of a `mergeItems`). */
+  /**
+   * Ids of items that are undone together or not at all (the two records of a `mergeItems`). One for which nothing
+   * is to be undone may be named here and not in `items`.
+   */
   readonly together?: readonly string[];
 }
 

@@ -775,14 +775,20 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     const ownerIds = new Set(inverse.items.map((i) => i.id));
     const records = new Map(inverse.items.flatMap((i) => (i.record ? [[i.id, i.record] as const] : [])));
     const sharedNode = Object.values(inverse.shared).flatMap((d) => [...(d.upsertNodes ?? []), ...(d.addedNodes ?? []), ...(d.removedNodes ?? [])])[0];
+    // Redoing a merge deletes a record again: the one it goes into has to be there, also when nothing is written for it.
+    const isMerge = [...records.values()].some((r) => r.op === 'delete');
+    const others = isMerge ? (inverse.together ?? []).filter((id) => !ownerIds.has(id)) : [];
     return {
       operation: 'revert',
-      units: inverse.items.map((i) => ({
-        id: i.id,
-        ...(i.record ? { record: i.record } : {}),
-        ...(i.fields ? { fields: i.fields } : {}),
-        ...(i.fieldsAfter ? { fieldsAfter: i.fieldsAfter } : {}),
-      })),
+      units: [
+        ...others.map((id) => ({ id })),
+        ...inverse.items.map((i) => ({
+          id: i.id,
+          ...(i.record ? { record: i.record } : {}),
+          ...(i.fields ? { fields: i.fields } : {}),
+          ...(i.fieldsAfter ? { fieldsAfter: i.fieldsAfter } : {}),
+        })),
+      ],
       // A re-added membership must not bring back a group deleted since (the edge would create it
       // implicitly, past the tombstone guard) — unless the inverse itself restores that group.
       check: (rt, space, delta) => {
