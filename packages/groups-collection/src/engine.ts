@@ -342,16 +342,41 @@ export async function execute<T extends Record<string, unknown>>(
   };
   const abandonAll = (f: FailureInfo): Promise<void> => abandon(units.map((u) => [u, f] as const), f);
 
+  const survivorGone = (u: Unit<T>, o: Unit<T>): FailureInfo => ({
+    code: 'conflict',
+    reason: `Another writer deleted record '${o.id}' meanwhile, so '${u.id}' was not deleted either.`,
+  });
   /**
-   * After `u`'s record was deleted: is a record that stands with it (the one it was merged into) gone too? Another
-   * writer may be merging that one away. Each deletes first and looks then, so of two that cross at least one sees it.
-   * A read that fails says nothing: the merge goes on, since undoing it would need the same provider.
+   * After `u`'s record was deleted: is the record it was merged into still there, with the groups it was given? Another
+   * writer may be merging that one away, or have put it back as it was before. Each deletes first and looks then, so of
+   * two that cross at least one sees it. A read that fails says nothing: the merge goes on, since undoing it would need
+   * the same provider.
    */
-  const survivorGone = async (u: Unit<T>): Promise<FailureInfo | undefined> => {
+  const lostSurvivor = async (u: Unit<T>): Promise<FailureInfo | undefined> => {
     for (const o of linked(u)) {
-      if (!o.record && 'missing' in (await readRecord(ctx, o.id))) {
-        return { code: 'conflict', reason: `Another writer deleted record '${o.id}' meanwhile, so '${u.id}' was not deleted either.` };
+      const found = await readRecord(ctx, o.id);
+      if ('missing' in found) return survivorGone(u, o);
+      const lost = 'record' in found && patches.get(o.id)?.checks.find(({ field, join }) => join.some((g) => !fieldGroups(found.record[field]).includes(g)));
+      if (lost) return { code: 'conflict', reason: `Another writer changed the '${lost.field}' field of record '${o.id}' meanwhile, so '${u.id}' was not deleted.` };
+    }
+    return undefined;
+  };
+  /**
+   * After the store writes: did they give memberships to a record that another writer has deleted since? Where these
+   * are gone with it, that writer saw them, and has taken them along (a merge of the merged one): then both stand.
+   */
+  const strandedSurvivor = async (u: Unit<T>): Promise<FailureInfo | undefined> => {
+    for (const o of linked(u)) {
+      const given = applied.flatMap(({ rt, delta }) => (delta.added ?? []).filter((e) => e.child === o.id).map((e) => ({ rt, id: e.id })));
+      if (!given.length || !('missing' in (await readRecord(ctx, o.id)))) continue;
+      for (const rt of new Set(given.map((g) => g.rt))) {
+        try {
+          await loadStore(rt);
+        } catch {
+          return survivorGone(u, o); // cannot be told: the record comes back, and the undo says what it could not restore
+        }
       }
+      if (given.some((g) => g.rt.current.edges.has(g.id))) return survivorGone(u, o);
     }
     return undefined;
   };
@@ -422,7 +447,7 @@ export async function execute<T extends Record<string, unknown>>(
         await ctx.provider.create(prev);
         ctx.recordIds.add(u.id);
       });
-      return (await survivorGone(u)) ?? true;
+      return (await lostSurvivor(u)) ?? true;
     }
 
     if (!written) return true;
@@ -573,10 +598,9 @@ export async function execute<T extends Record<string, unknown>>(
     }
   }
 
-  // Memberships were written for a record that another writer may have deleted since.
-  for (const u of applied.length ? units.filter((x) => x.record?.op === 'delete') : []) {
-    const gone = await survivorGone(u);
-    if (gone) await abandon([[u, gone]]);
+  for (const u of units.filter((x) => x.record?.op === 'delete')) {
+    const stranded = await strandedSurvivor(u);
+    if (stranded) await abandon([[u, stranded]]);
   }
 
   // 5. embedded caches ──────────────────────────────────────────────────────
@@ -639,7 +663,7 @@ export async function execute<T extends Record<string, unknown>>(
     expect,
     ...(Object.keys(expectEdges).length ? { expectEdges } : {}),
     // Undoing a linked pair is all-or-nothing too (the pair may be partly gone since).
-    ...(plan.together && plan.together.filter((id) => items.has(id)).length > 1 ? { together: plan.together.filter((id) => items.has(id)) } : {}),
+    ...(plan.together?.some((id) => items.has(id)) ? { together: plan.together } : {}),
   };
 
   // A group operation names its group as succeeded iff the group-level change applied (no member was left behind).

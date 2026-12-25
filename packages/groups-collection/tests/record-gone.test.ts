@@ -49,6 +49,24 @@ describe('two merges that cross', () => {
     }
   });
 
+  it('the same with records that have no group at all', async () => {
+    const inner = createInMemoryProvider<Item>(records());
+    const provider = afterDelete(inner, meeting(2));
+    const [p, q] = await Promise.all([tags(provider).mergeItems('a', 'b'), tags(provider).mergeItems('b', 'a')]);
+    expect(await idsIn(inner)).toEqual(['a', 'b', 'c', 'd']);
+    expect([p, q].map((r) => r.failed.map((f) => f.code))).toEqual([['conflict', 'conflict'], ['conflict', 'conflict']]);
+  });
+
+  it('the one that stays was put back by them without the tag it was given: refused, and the tag is not lost', async () => {
+    const inner = createInMemoryProvider<Item>([{ id: 'a', title: 'a', tags: ['x'] }, { id: 'b', title: 'b' }]);
+    const older = await inner.getOne('b');
+    // Their undo, of a merge of `b` that began before the tag came.
+    const provider = afterDelete(inner, async () => { await inner.delete('b'); await inner.create(older); });
+    const r = await tags(provider).mergeItems('a', 'b');
+    expect(r.failed.map((f) => [f.id, f.code, f.inconsistent])).toEqual([['a', 'conflict', undefined], ['b', 'conflict', undefined]]);
+    expect((await inner.getOne('a')).tags).toEqual(['x']);
+  });
+
   it('the second one comes to its delete after the first has ended: the first holds, the second fails', async () => {
     const store = createMemoryGroupStore({ profile: 'polyhierarchy', edges: [edge('x', 'a'), edge('y', 'b')] });
     const inner = createInMemoryProvider<Item>(records());
@@ -85,6 +103,39 @@ describe('two merges that cross', () => {
     expect(r.failed.map((f) => [f.id, f.code, f.inconsistent])).toEqual([['c', 'conflict', undefined], ['d', 'conflict', undefined]]);
     expect(await idsIn(inner)).toEqual(['a', 'b', 'c']);
     expect(await members(store)).toEqual(['x>c', 'y>b']);
+  });
+
+  it('a into b, and then b into c while the first ends: both stand, and c has the groups of all', async () => {
+    const store = createMemoryGroupStore({ profile: 'polyhierarchy', edges: [edge('x', 'a'), edge('y', 'b')] });
+    const inner = createInMemoryProvider<Item>(records());
+    const two = tab(inner, store);
+    const one = tab(inner, interceptStore(store, (call, ...args) => (call === 1 ? store.apply(...args).then(async (written) => { expect((await two.mergeItems('b', 'c')).ok).toBe(true); return written; }) : undefined)));
+    await one.load();
+    expect((await one.mergeItems('a', 'b')).failed).toEqual([]);
+    expect(await idsIn(inner)).toEqual(['c', 'd']);
+    expect(await members(store)).toEqual(['x>c', 'y>c']);
+  });
+
+  it('a redo of a merge that moved no group: the one that stays has to be there still', async () => {
+    const inner = createInMemoryProvider<Item>(records());
+    const tc = tags(inner);
+    const undone = await tc.revert((await tc.mergeItems('a', 'b')).inverse);
+    expect(undone.failed).toEqual([]);
+    const redone = await tc.revert(undone.inverse);
+    expect(redone.failed).toEqual([]);
+    const again = await tc.revert(redone.inverse);
+    await inner.delete('b');
+    expect((await tc.revert(again.inverse)).failed.map((f) => [f.id, f.code])).toEqual([['b', 'notFound'], ['a', 'notFound']]);
+    expect(await idsIn(inner)).toEqual(['a', 'c', 'd']);
+  });
+
+  it('its undo gives the record back, though the one that stayed was deleted since', async () => {
+    const inner = createInMemoryProvider<Item>(records());
+    const tc = tags(inner);
+    const merged = await tc.mergeItems('a', 'b');
+    await tc.deleteItem('b');
+    expect((await tc.revert(merged.inverse)).failed).toEqual([]);
+    expect(await idsIn(inner)).toEqual(['a', 'c', 'd']);
   });
 
   it.each([['chained, and theirs has nothing to write', 'b'], ['deleted', undefined]])('the one that stays goes after the first look (%s): seen at the end', async (_, into) => {
@@ -176,6 +227,16 @@ describe('a record changed right before it is deleted', () => {
     expect((await inner.getList({})).data.map((x) => [x.id, x.tags])).toEqual([['a', ['x', 'theirs']], ['b', ['y']]]);
     expect((await tc.mergeItems('a', 'b')).ok).toBe(true); // asked again, with what is there now
     expect((await inner.getOne('b')).tags).toEqual(['y', 'x', 'theirs']);
+  });
+
+  it('cannot be read right before it is deleted: it is not deleted', async () => {
+    const inner = createInMemoryProvider<Item>(records());
+    let isDown = false;
+    const down = <R>(f: () => Promise<R>) => (isDown ? Promise.reject(new Error('no network')) : f());
+    const provider = afterFirstRead({ ...inner, getList: (q) => down(() => inner.getList(q)), getOne: (id) => down(() => inner.getOne(id)) }, 'a', async () => { isDown = true; });
+    const r = await defineTaggedCollection<Item>({ provider, spaces: { tags: { edges: { embedded: 'tags' } } } }).deleteItem('a');
+    expect(r.failed).toMatchObject([{ id: 'a', code: 'recordRead' }]);
+    expect(await idsIn(inner)).toEqual(['a', 'b', 'c', 'd']);
   });
 
   it('deleted by them already: not found, as with a fresh view, and nothing to undo', async () => {
