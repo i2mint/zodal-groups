@@ -126,6 +126,15 @@ describe('the first operation of a tab, which loads and then reads the record', 
     expect(await members(store)).toEqual(operation === 'deleteItem' ? [] : ['y>b']);
   });
 
+  it('the same in each of two stores', async () => {
+    const [g, h] = [createMemoryGroupStore({ profile: 'polyhierarchy' }), createMemoryGroupStore({ profile: 'polyhierarchy' })];
+    const inner = createInMemoryProvider<Item>(items());
+    const provider = { ...inner, delete: async (id: string) => { for (const s of [g, h]) await s.apply({ added: [edge('y', 'a')] }); return inner.delete(id); } };
+    const tc = defineTaggedCollection<Item>({ provider, spaces: { g: { edges: g }, h: { edges: h } }, retryDelayMs: 0 });
+    expect((await tc.deleteItem('a')).ok).toBe(true);
+    expect([await members(g), await members(h)]).toEqual([[], []]);
+  });
+
   it('the record comes back when the store cannot be read after its delete', async () => {
     const store = createMemoryGroupStore({ profile: 'polyhierarchy' });
     const inner = createInMemoryProvider<Item>(items());

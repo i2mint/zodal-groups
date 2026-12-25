@@ -30,7 +30,7 @@ import { applyDelta, edgesInto, nodeId, type Edge, type EdgeDelta, type EdgeId, 
 import type { DataProvider } from '@zodal/store';
 import { combine, fitUndo, isEmptyDelta, partition, sameData, type LeftOut } from './delta.js';
 import { commit, fieldGroups, isRecordEdge, loadStore, nextField, recordEdgeGroup, resyncEmbedded, type FieldOrder, type SpaceRuntime } from './spaces.js';
-import { readRecord } from './records.js';
+import { readRecord, type RecordRead } from './records.js';
 import type { CollectionInverse, Failure, FailureCode, ItemInverse, OperationResult, RecordOp } from './types.js';
 
 /** One item of an operation. `id` is replaced by the provider's id after a create without one. */
@@ -368,7 +368,8 @@ export async function execute<T extends Record<string, unknown>>(
     for (const o of linked(u)) {
       const found = await readRecord(ctx, o.id);
       if ('missing' in found) return survivorGone(u, o);
-      const lost = 'record' in found && patches.get(o.id)?.checks.find(({ field, join }) => join.some((g) => !fieldGroups(found.record[field]).includes(g)));
+      const given = patches.get(o.id);
+      const [lost] = 'record' in found && given ? lostIn(found.record, given) : [];
       if (lost) return { code: 'conflict', reason: `Another writer changed the '${lost.field}' field of record '${o.id}' meanwhile, so '${u.id}' was not deleted.` };
     }
     return undefined;
@@ -394,6 +395,30 @@ export async function execute<T extends Record<string, unknown>>(
       if (left.length) return { ...survivorGone(u, o), reason: `${survivorGone(u, o).reason} Some of the groups it was to give may have gone where that writer put them.`, inconsistent: true };
     }
     return undefined;
+  };
+
+  /**
+   * Write the fields, and read the record back: a throw does not say whether it landed. A field that was absent is
+   * restored as `undefined`, which a provider that sends JSON leaves out (or refuses, when nothing else is in the
+   * patch): where our groups are still in it then, they are taken out of it instead.
+   */
+  const writeFields = async (id: string, write: FieldWrite): Promise<{ found: RecordRead<T>; threw?: { error: unknown } }> => {
+    const send = async (patch: FieldWrite['patch']) => {
+      let threw: { error: unknown } | undefined;
+      try {
+        await ctx.provider.update(id, patch as Partial<T>);
+      } catch (error) {
+        threw = { error };
+      }
+      return { found: await readRecord(ctx, id), threw };
+    };
+    const first = await send(write.patch);
+    if (!('record' in first.found)) return first;
+    const { record } = first.found;
+    const lost = lostIn(record, write);
+    // Where a field that was sent did not land either, the write failed, or another writer came between: not sent again.
+    if (!lost.length || lost.some(({ field }) => write.patch[field] !== undefined)) return first;
+    return send(Object.fromEntries(lost.map(({ field, leave, order }) => [field, nextField(record[field], new Set(leave), [], order)])));
   };
 
   /**
@@ -467,25 +492,16 @@ export async function execute<T extends Record<string, unknown>>(
 
     if (!written) return true;
     const prev = before.get(u.id)!;
-    let threw: { error: unknown } | undefined;
-    try {
-      await ctx.provider.update(u.id, written.patch as Partial<T>);
-    } catch (error) {
-      threw = { error };
-    }
     // A provider has no revision to write against: read back, so a throw that landed is not
     // reported as failed, and a concurrent writer that replaced the field is not believed to hold ours.
-    const found = await readRecord(ctx, u.id);
+    const { found, threw } = await writeFields(u.id, written);
     if ('error' in found) {
       return unknown(threw ? 'the update threw and reading it back failed' : 'reading it back after the update failed', found.error);
     }
     if ('missing' in found) {
       return { code: 'conflict', reason: `Record '${u.id}' disappeared while it was written (another writer deleted it).`, inconsistent: true };
     }
-    const lost = written.checks.filter(({ field, join, leave }) => {
-      const groups = new Set(fieldGroups(found.record[field]));
-      return join.some((g) => !groups.has(g)) || leave.some((g) => groups.has(g));
-    });
+    const lost = lostIn(found.record, written);
     if (!lost.length) {
       // Read, then written: a provider has no revision to write against, so a change made between the two is lost.
       undoRecord.set(u, async () => {
@@ -493,7 +509,13 @@ export async function execute<T extends Record<string, unknown>>(
         if ('error' in now) throw now.error;
         if ('missing' in now) throw new Error('another writer deleted it');
         const restore = fieldRestore(written, prev, now.record);
-        if (Object.keys(restore).length) await ctx.provider.update(u.id, restore as Partial<T>);
+        if (restore.checks.length) {
+          const { found: after, threw: failure } = await writeFields(u.id, restore);
+          if ('error' in after) throw new Error(`reading it back failed: ${message(after.error)}`);
+          if ('missing' in after) throw new Error('another writer deleted it');
+          const [left] = lostIn(after.record, restore);
+          if (left) throw failure?.error ?? new Error(`its '${left.field}' field still does not hold what it did`);
+        }
         const moved = movedOn(written, prev, now.record);
         if (moved) throw new Error(moved);
       });
@@ -715,20 +737,31 @@ interface FieldWrite {
   readonly checks: ReadonlyArray<{ readonly field: string; readonly join: readonly string[]; readonly leave: readonly string[]; readonly order: FieldOrder }>;
 }
 
+/** The fields in which `record` does not hold what `write` was to leave there. */
+const lostIn = (record: Readonly<Record<string, unknown>>, write: FieldWrite): FieldWrite['checks'] =>
+  write.checks.filter(({ field, join, leave }) => {
+    const groups = new Set(fieldGroups(record[field]));
+    return join.some((g) => !groups.has(g)) || leave.some((g) => groups.has(g));
+  });
+
 /**
  * What to write to undo `written` in the record as it is `now`: a field nobody changed since is as it was before, order
  * and all. In one that another writer changed, only the groups this write put in or took out are put right.
  */
-function fieldRestore(written: FieldWrite, prev: Readonly<Record<string, unknown>>, now: Readonly<Record<string, unknown>>): Record<string, unknown> {
-  const restore: Record<string, unknown> = {};
+function fieldRestore(written: FieldWrite, prev: Readonly<Record<string, unknown>>, now: Readonly<Record<string, unknown>>): FieldWrite {
+  const patch: Record<string, unknown> = {};
+  const checks: Array<FieldWrite['checks'][number]> = [];
   for (const { field, join, leave, order } of written.checks) {
     const had = new Set(fieldGroups(prev[field]));
-    const next = sameData(now[field], written.patch[field])
-      ? prev[field]
-      : nextField(now[field], new Set(join.filter((g) => !had.has(g))), leave.filter((g) => had.has(g)), order);
-    if (!sameData(now[field], next)) restore[field] = next;
+    const [out, back] = [join.filter((g) => !had.has(g)), leave.filter((g) => had.has(g))];
+    // Taken away, and emptied where the provider cannot do that (`writeFields`).
+    const isEmptied = written.patch[field] === undefined && Array.isArray(now[field]) && !(now[field] as unknown[]).length;
+    const next = isEmptied || sameData(now[field], written.patch[field]) ? prev[field] : nextField(now[field], new Set(out), back, order);
+    if (sameData(now[field], next)) continue;
+    patch[field] = next;
+    checks.push({ field, join: back, leave: out, order });
   }
-  return restore;
+  return { patch, checks };
 }
 
 /**
