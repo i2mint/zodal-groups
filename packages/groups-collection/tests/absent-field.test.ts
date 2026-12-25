@@ -73,6 +73,13 @@ describe('a record without the field, over JSON', () => {
     expect(isInconsistent).toBe(false);
   });
 
+  it('a field that another writer has emptied meanwhile stays empty', async () => {
+    const inner = createInMemoryProvider<Item>([{ id: 'a', title: 'A', tags: ['k'] }, { id: 'b', title: 'B', tags: ['x'] }]);
+    const tc = defineTaggedCollection<Item>({ provider: overJson(inner).provider, spaces: { ...spaces, g: { edges: failing(() => inner.update('a', { tags: [] })) } }, retryDelayMs: 0 });
+    expect((await tc.mergeItems('b', 'a')).ok).toBe(false);
+    expect((await inner.getOne('a')).tags).toEqual([]);
+  });
+
   it('a tag that another writer gives it while the field is emptied stays too', async () => {
     const { inner, isInconsistent } = await halfMerged((p) => ({ ...p, update: async (id, patch) => { const r = await p.update(id, patch); if (id === 'a' && !('tags' in patch && patch.tags)) await p.update('a', { tags: ['x', 'theirs'] }); return r; } }));
     expect((await inner.getOne('a')).tags).toEqual(['theirs']);

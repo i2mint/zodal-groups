@@ -546,13 +546,29 @@ describe('undoing a half-done operation: ranks, rules and groups that went (#97)
     expect((await saidOfOld(own, async (other) => { await other.mergeGroups('old', 'y'); return other.untag(['d'], 'y'); })).said).toEqual([]);
   });
 
-  it('is said once for each group, in linear time', () => {
+  it('is said once for each group, also for an item in thousands of them', () => {
     const [mine, own] = ['y', 'old'].map((g) => Array.from({ length: 2000 }, (_, i) => edge(`${g}${i}`, 'd')));
     const left = createGroupSpace({ profile: 'polyhierarchy', edges: [...mine!, ...own!] });
+    const now = createGroupSpace({ profile: 'polyhierarchy', edges: mine! });
     const started = performance.now();
-    const said = fitUndo({ removed: mine!.map((e) => e.id) }, { left, now: createGroupSpace({ profile: 'polyhierarchy', edges: mine! }), gone: new Set() }).leftOut;
+    const said = fitUndo({ removed: mine!.map((e) => e.id) }, { left, now, gone: new Set() }).leftOut;
     expect(said).toHaveLength(2000);
     expect(performance.now() - started).toBeLessThan(2000); // four million entries before
+  });
+
+  it('of two groups that are gone, one new one explains one: both are said', () => {
+    const was = [edge('y', 'd'), edge('old', 'd'), edge('older', 'd')];
+    const [left, now] = [was, [was[0]!, edge('new', 'd')]].map((edges) => createGroupSpace({ profile: 'polyhierarchy', edges }));
+    const { leftOut } = fitUndo({ removed: [was[0]!.id] }, { left: left!, now: now!, gone: new Set() });
+    expect(leftOut.map((l) => /it was in '(\w+)'/.exec(l.reason)?.[1]).sort()).toEqual(['old', 'older']);
+  });
+
+  it('merged into the second of the groups this write gave it', () => {
+    const mine = [edge('y1', 'd'), edge('y2', 'd')];
+    const left = createGroupSpace({ profile: 'polyhierarchy', edges: [...mine, edge('old', 'd'), edge('old', 'c')] });
+    const now = createGroupSpace({ profile: 'polyhierarchy', edges: [...mine, edge('y2', 'c')] });
+    const { leftOut } = fitUndo({ removed: mine.map((e) => e.id) }, { left, now, gone: new Set() });
+    expect(leftOut.map((l) => l.reason)).toEqual([expect.stringMatching(/it was in 'old'.*merged into 'y2'/)]);
   });
 
   it('also where this write gave it a rank in its own group', () => {
