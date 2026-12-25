@@ -38,7 +38,7 @@ import { createCommands, operations } from './commands.js';
 import { readAll } from './records.js';
 import { canPushFilter, filterProblem, localFilter } from './rule.js';
 import { alreadyThere, combine, concatDeltas, partition } from './delta.js';
-import { emptyInverse, execute, PENDING_ID, type EngineContext, type Plan, type Unit } from './engine.js';
+import { emptyInverse, execute, PENDING_ID, Refusal, type EngineContext, type Plan, type Unit } from './engine.js';
 import {
   createSpaceRuntime,
   deriveEmbedded,
@@ -149,8 +149,15 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
   const run = (operation: string, spaces: readonly (string | undefined)[], makePlan: () => Plan<T> | OperationResult<T>): Promise<OperationResult<T>> =>
     serialize(async () => {
       const used = spaces.map((name) => runtime(name));
+      for (const rt of used) rt.justRead = false;
       await ensureLoaded(used);
-      const planned = makePlan();
+      let planned = planOrRefuse(makePlan);
+      const old = 'ok' in planned ? used.filter((rt) => rt.mode === 'store' && !rt.justRead) : [];
+      if (old.length) {
+        // Refused, or done already, by our last view of the store: look again before saying so.
+        for (const rt of old) await loadStore(rt);
+        planned = planOrRefuse(makePlan);
+      }
       if ('ok' in planned) return planned;
       const unread = planned.spaces.find((rt) => !used.includes(rt));
       if (unread) throw new Error(`${operation}: space '${unread.name}' was not read first (a bug in this package).`);
@@ -165,6 +172,21 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     failed: [{ id, code, reason }],
     inverse: emptyInverse(),
   });
+  /** `makePlan`, with a `Refusal` turned into the operation's result. */
+  const planOrRefuse = (makePlan: () => Plan<T> | OperationResult<T>): Plan<T> | OperationResult<T> => {
+    try {
+      return makePlan();
+    } catch (e) {
+      if (e instanceof Refusal) return refuse(e.id, e.code, e.message);
+      throw e;
+    }
+  };
+  /** The node of `group` in this view of the space; refuses the operation where there is none. */
+  const groupIn = (rt: SpaceRuntime, space: GroupSpace, group: string): Node => {
+    const node = space.nodes.get(nodeId(group));
+    if (!node) throw new Refusal('notFound', `No group '${group}' in space '${rt.name}'.`, group);
+    return node as Node;
+  };
   const done = (id: string): OperationResult<T> => ({ ok: true, succeeded: [id], failed: [], inverse: emptyInverse() });
   const units = (ids: readonly string[]): Unit<T>[] => [...new Set(ids.map(String))].map((id) => ({ id }));
 
@@ -532,8 +554,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     deleteGroup(group, opts = {}) {
       return run('deleteGroup', [opts.space], () => {
         const rt = runtime(opts.space);
-        const g = nodeId(group);
-        if (!rt.current.nodes.has(g)) return refuse(group, 'notFound', `No group '${group}' in space '${rt.name}'.`);
+        const g = groupIn(rt, rt.current, group).id;
         const refused = notAGroupRecord(rt, group, 'deleting');
         if (refused) return refused;
         const members = rt.mode === 'embedded' ? recordMembers(rt.current, g) : [];
@@ -542,7 +563,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
           units: units(members),
           spaces: [rt],
           subject: group,
-          build: perMember((space) => deleteNodeDelta(space, g), members),
+          build: perMember((space) => deleteNodeDelta(space, groupIn(rt, space, group).id), members),
         };
       });
     },
@@ -552,8 +573,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
         const rt = runtime(opts.space);
         const into = canonical(rt, alias);
         if (from === into) throw new Error(`mergeGroups: cannot merge '${from}' into itself.`);
-        const f = nodeId(from);
-        if (!rt.current.nodes.has(f)) return refuse(from, 'notFound', `No group '${from}' in space '${rt.name}'.`);
+        const f = groupIn(rt, rt.current, from).id;
         const refused = notAGroupRecord(rt, from, 'merging away');
         if (refused) return refused;
         const members = rt.mode === 'embedded' ? recordMembers(rt.current, f) : [];
@@ -562,7 +582,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
           units: units(members),
           spaces: [rt],
           subject: from,
-          build: perMember((space) => rankMerge(rt, space, into, mergeDelta(space, f, nodeId(into), { mintId: mergeIds(rt, space, from) })), members),
+          build: perMember((space) => rankMerge(rt, space, into, mergeDelta(space, groupIn(rt, space, from).id, nodeId(into), { mintId: mergeIds(rt, space, from) })), members),
         };
       });
     },
@@ -572,46 +592,47 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
         const rt = runtime(opts.space);
         const by = opts.by ?? (rt.mode === 'embedded' ? 'id' : 'label');
         const g = nodeId(group);
-        const node = rt.current.nodes.get(g);
-        if (!node) return refuse(group, 'notFound', `No group '${group}' in space '${rt.name}'.`);
+        groupIn(rt, rt.current, group);
         if (by === 'label') {
           if (rt.mode === 'embedded') {
             throw new Error(`renameGroup: space '${rt.name}' stores group ids in the '${rt.field}' field, so a label cannot be persisted; rename by id.`);
           }
-          if (node.label === name) return done(group);
           return {
             operation: 'renameGroup',
             units: [],
             spaces: [rt],
             subject: group,
-            build: (_r, space) => (space.nodes.has(g) ? { upsertNodes: [{ id: g, label: name }] } : {}),
+            build: (_r, space) => (groupIn(rt, space, group).label === name ? {} : { upsertNodes: [{ id: g, label: name }] }),
           };
         }
         if (name === group) return done(group);
         const refused = notAGroupRecord(rt, group, 'renaming');
         if (refused) return refused;
-        if (rt.current.nodes.has(nodeId(name))) {
-          return refuse(
-            group,
+        const to = nodeId(name);
+        /** The group, where it can take the new id. */
+        const renamed = (space: GroupSpace): Node => {
+          const live = groupIn(rt, space, group);
+          if (!space.nodes.has(to)) return live;
+          throw new Refusal(
             'groupExists',
             `'${name}' already exists in space '${rt.name}'; renaming '${group}' to it would merge them. If that is meant — or a previous rename was partly applied (some members already moved) — finish it with mergeGroups('${group}', '${name}').`,
+            group,
           );
-        }
+        };
+        renamed(rt.current);
         const members = rt.mode === 'embedded' ? recordMembers(rt.current, g) : [];
-        const to = nodeId(name);
         return {
           operation: 'renameGroup',
           units: units(members),
           spaces: [rt],
           subject: group,
           build: (r, space, ids) => {
-            const live = space.nodes.get(g);
-            if (!live) return {};
+            const live = renamed(space);
             // A rename by id is a merge into a new node that keeps the old one's label, payload and
             // family. The new node is created even when only some members move, so a partly applied
             // rename is completed by mergeGroups(from, to) without losing those fields.
             const moved = perMember((s2) => rankMerge(rt, s2, name, mergeDelta(s2, g, to, { mintId: mergeIds(rt, s2, group) })), members)(r, space, ids);
-            return space.nodes.has(to) ? moved : concatDeltas([{ addedNodes: [{ ...live, id: to } as Node] }, moved]);
+            return concatDeltas([{ addedNodes: [{ ...live, id: to } as Node] }, moved]);
           },
         };
       });
@@ -625,7 +646,6 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
         }
         const problem = rule === null ? undefined : filterProblem(rule);
         if (problem) throw new Error(`setRule: ${problem}.`);
-        if (rule === null && rt.current.nodes.get(nodeId(canonical(rt, group)))?.rule === undefined) return done(canonical(rt, group));
         return {
           operation: 'setRule',
           units: [],
@@ -637,6 +657,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
             const live = space.nodes.get(g);
             if (!live) return rule === null ? {} : { upsertNodes: [{ id: g, rule, ...(opts.label !== undefined ? { label: opts.label } : {}) }] };
             if (rule === null) {
+              if (live.rule === undefined) return {};
               // Clearing the rule of a node that is nothing else (no label, payload, family, edge) drops it.
               const { id: _id, rule: _rule, ...rest } = live;
               const bare = !Object.values(rest).some((x) => x !== undefined) && !edgesOf(space, g).length && !edgesInto(space, g).length;
@@ -708,7 +729,12 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
         // Memberships only: an `excludes` edge (D36) or an alias says the item is NOT a ranked member (#66).
         const member = (space: GroupSpace, child: string) =>
           edgesOf(space, g).find((e) => e.child === child && isMembershipKind(space.profile, e.kind));
-        if (!member(rt.current, id)) return refuse(id, 'notFound', `'${id}' is not in '${group}'.`);
+        const memberOrRefuse = (space: GroupSpace): Edge => {
+          const edge = member(space, id);
+          if (!edge) throw new Refusal('notFound', `'${id}' is not in '${group}'.`, id);
+          return edge;
+        };
+        memberOrRefuse(rt.current);
         if (anchor === id) return done(id);
         if (!member(rt.current, anchor)) {
           return refuse(anchor, 'notFound', `'${anchor}' is not in '${group}', so nothing can be placed next to it.`);
@@ -718,8 +744,8 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
           units: units([id]),
           spaces: [rt],
           build: (_r, space, ids) => {
-            const edge = ids.length ? member(space, ids[0]!) : undefined;
-            if (!edge) return {};
+            if (!ids.length) return {};
+            const edge = memberOrRefuse(space);
             const { ordered, reranked } = ranking(space, group, new Set([edge.child as string]));
             const [lo, hi] = slot(ordered, position);
             // Same edge, new rank: removed and re-added under its id, so the inverse restores it exactly.

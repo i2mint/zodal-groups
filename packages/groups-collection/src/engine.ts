@@ -31,7 +31,7 @@ import type { DataProvider } from '@zodal/store';
 import { combine, fitUndo, isEmptyDelta, partition, sameData, type LeftOut } from './delta.js';
 import { commit, fieldGroups, isRecordEdge, loadStore, nextField, recordEdgeGroup, resyncEmbedded, type FieldOrder, type SpaceRuntime } from './spaces.js';
 import { readRecord } from './records.js';
-import type { CollectionInverse, Failure, ItemInverse, OperationResult, RecordOp } from './types.js';
+import type { CollectionInverse, Failure, FailureCode, ItemInverse, OperationResult, RecordOp } from './types.js';
 
 /** One item of an operation. `id` is replaced by the provider's id after a create without one. */
 export interface Unit<T> {
@@ -51,7 +51,8 @@ export interface Plan<T> {
   readonly spaces: readonly SpaceRuntime[];
   /**
    * The delta for `ids` (a subset of the units' ids) against `current`. Called again after a
-   * conflict, so it must compute from the operation's intent, not from a snapshot.
+   * conflict, so it must compute from the operation's intent, not from a snapshot. Throws a `Refusal`
+   * where the operation cannot be done at all.
    */
   readonly build: (rt: SpaceRuntime, current: GroupSpace, ids: readonly string[]) => EdgeDelta;
   /** Per space, nodes that must still look like this (a revert never overwrites a newer change). */
@@ -101,6 +102,13 @@ interface Applied {
 export const PENDING_ID = '\u0000pending:';
 
 const message = (e: unknown): string => (e instanceof Error ? e.message : String(e));
+
+/** Thrown by a builder: the operation makes no sense in this view of the space (its group is gone, say). */
+export class Refusal extends Error {
+  constructor(readonly code: FailureCode, reason: string, readonly id: string) {
+    super(reason);
+  }
+}
 
 export const emptyInverse = <T>(): CollectionInverse<T> => ({ items: [], shared: {}, expect: {} });
 
@@ -199,11 +207,12 @@ export async function execute<T extends Record<string, unknown>>(
     return out;
   };
 
-  /** `plan.build`, with a throw (e.g. ranks that tie in foreign data) turned into a failure. */
+  /** `plan.build`, with a throw (a `Refusal`, or e.g. ranks that tie in foreign data) turned into a failure. */
   const build = (rt: SpaceRuntime, ids: readonly string[]): { delta: EdgeDelta } | { error: FailureInfo } => {
     try {
       return { delta: plan.build(rt, rt.current, ids) };
     } catch (e) {
+      if (e instanceof Refusal) return { error: { code: e.code, reason: e.message } };
       return { error: { code: 'violation', reason: `Space '${rt.name}': ${message(e)}` } };
     }
   };
@@ -224,8 +233,11 @@ export async function execute<T extends Record<string, unknown>>(
       ];
     });
 
-  /** Which items `rt`'s current space refuses: per item, or all of them. Does not mutate `units`. */
-  const validate = (rt: SpaceRuntime): { dropped: Array<[Unit<T>, FailureInfo]>; all?: FailureInfo } => {
+  /**
+   * Which items `rt`'s current space refuses: per item, or all of them; and whether there is `nothing` to
+   * write for the others. Does not mutate `units`.
+   */
+  const validate = (rt: SpaceRuntime): { dropped: Array<[Unit<T>, FailureInfo]>; all?: FailureInfo; nothing?: boolean } => {
     let live = [...units];
     const dropped: Array<[Unit<T>, FailureInfo]> = [];
     for (;;) {
@@ -240,7 +252,7 @@ export async function execute<T extends Record<string, unknown>>(
         ...(dry && !dry.ok ? dry.violations : []),
       ];
       const stale = expectViolations(rt);
-      if (!owned.length && !stale.length) return { dropped };
+      if (!owned.length && !stale.length) return { dropped, nothing: !dry };
       const byId = new Map(live.map((u) => [u.id, u]));
       const perUnit = new Map<Unit<T>, Violation[]>();
       const rest: Violation[] = [...stale];
@@ -521,10 +533,10 @@ export async function execute<T extends Record<string, unknown>>(
   for (const rt of plan.spaces) {
     if (nothingLeft()) break;
     let checked = validate(rt);
-    // A record deleted here may be in a group since the last read: with nothing to write for it, no conflict would show that.
-    const mayHoldMore = (): boolean => units.some((u) => u.record?.op === 'delete' && !edgesInto(rt.current, nodeId(u.id)).length);
-    if (rt.mode === 'store' && (checked.all || checked.dropped.length || mayHoldMore())) {
-      // The refusal may come from our last view of the store, not the store: look again before refusing.
+    // The refusal may come from our last view of the store, not the store. So may "nothing to do": with nothing
+    // written, no conflict would show what another writer did since. Look again before answering either.
+    const isAboutNothing = groupLevel && plan.subject === undefined;
+    if (rt.mode === 'store' && !rt.justRead && !isAboutNothing && (checked.all || checked.dropped.length || checked.nothing)) {
       await loadStore(rt);
       checked = validate(rt);
     }
