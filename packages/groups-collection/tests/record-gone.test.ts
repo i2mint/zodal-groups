@@ -21,11 +21,15 @@ const beforeDelete = (provider: DataProvider<Item>, f: (id: string) => Promise<u
 /** `provider`, with `f` run after each delete. */
 const afterDelete = (provider: DataProvider<Item>, f: (id: string) => Promise<unknown>): DataProvider<Item> => ({ ...provider, delete: async (id) => { await provider.delete(id); await f(id); } });
 
+const signal = () => {
+  let give!: () => void;
+  const given = new Promise<void>((resolve) => { give = resolve; });
+  return { give, given };
+};
 /** Resolves for everyone once `n` have come. */
 const meeting = (n: number) => {
-  let open!: () => void;
-  const all = new Promise<void>((resolve) => { open = resolve; });
-  return () => { if (--n === 0) open(); return all; };
+  const all = signal();
+  return () => { if (--n === 0) all.give(); return all.given; };
 };
 
 describe('two merges that cross', () => {
@@ -114,6 +118,33 @@ describe('two merges that cross', () => {
     expect((await one.mergeItems('a', 'b')).failed).toEqual([]);
     expect(await idsIn(inner)).toEqual(['c', 'd']);
     expect(await members(store)).toEqual(['x>c', 'y>c']);
+  });
+
+  it('b into c is half done when the first one looks: undone, and it says that something is left over', async () => {
+    const [g, h] = [createMemoryGroupStore({ profile: 'polyhierarchy', edges: [edge('x', 'a')] }), createMemoryGroupStore({ profile: 'polyhierarchy', edges: [edge('y', 'a')] })];
+    const inner = createInMemoryProvider<Item>(records());
+    const spaces = (second: GroupStore) => ({ g: { edges: g }, h: { edges: second } });
+    const [half, looked] = [signal(), signal()];
+    // Theirs has written to `g`, and waits with `h` until the first one has ended.
+    const two = defineTaggedCollection<Item>({ provider: inner, spaces: spaces(interceptStore(h, (_, ...args) => { half.give(); return looked.given.then(() => h.apply(...args)); })), retryDelayMs: 0 });
+    let theirs: ReturnType<typeof two.mergeItems> | undefined;
+    const one = defineTaggedCollection<Item>({ provider: inner, spaces: spaces(interceptStore(h, (call, ...args) => (call === 1 ? h.apply(...args).then(async (written) => { theirs = two.mergeItems('b', 'c'); await half.given; return written; }) : undefined))), retryDelayMs: 0 });
+    const r = await one.mergeItems('a', 'b');
+    looked.give();
+    await theirs;
+    expect(r.failed.map((f) => [f.code, f.inconsistent])).toEqual([['conflict', true], ['conflict', true]]);
+    expect(await idsIn(inner)).toEqual(['a', 'c', 'd']);
+  });
+
+  it.each([['renamed', true], ['taken out', false]])('a tag that they have %s in the one that stays: undone, and said when theirs may be left over', async (_, isRenamed) => {
+    const inner = createInMemoryProvider<Item>([{ id: 'a', title: 'a', tags: ['x'] }, { id: 'b', title: 'b', tags: ['z'] }]);
+    const two = tags(inner);
+    const provider = afterDelete(inner, async () => { expect((await (isRenamed ? two.renameGroup('x', 'n') : two.untag(['b'], 'x'))).ok).toBe(true); });
+    const r = await tags(provider).mergeItems('a', 'b');
+    expect(r.failed.map((f) => f.code)).toEqual(['conflict', 'conflict']);
+    expect(r.failed.some((f) => f.inconsistent)).toBe(isRenamed);
+    if (isRenamed) expect(r.failed.map((f) => f.reason).join()).toMatch(/'x'.*'n'/);
+    expect((await inner.getList({})).data.map((x) => [x.id, x.tags])).toEqual(expect.arrayContaining([['a', ['x']], ['b', isRenamed ? ['z', 'n'] : ['z']]]));
   });
 
   it('a redo of a merge that moved no group: the one that stays has to be there still', async () => {

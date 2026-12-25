@@ -364,6 +364,7 @@ export async function execute<T extends Record<string, unknown>>(
   /**
    * After the store writes: did they give memberships to a record that another writer has deleted since? Where these
    * are gone with it, that writer saw them, and has taken them along (a merge of the merged one): then both stand.
+   * Where only some are gone, those stay where that writer put them, which is reported.
    */
   const strandedSurvivor = async (u: Unit<T>): Promise<FailureInfo | undefined> => {
     for (const o of linked(u)) {
@@ -376,7 +377,9 @@ export async function execute<T extends Record<string, unknown>>(
           return survivorGone(u, o); // cannot be told: the record comes back, and the undo says what it could not restore
         }
       }
-      if (given.some((g) => g.rt.current.edges.has(g.id))) return survivorGone(u, o);
+      const left = given.filter((g) => g.rt.current.edges.has(g.id));
+      if (left.length === given.length) return survivorGone(u, o);
+      if (left.length) return { ...survivorGone(u, o), reason: `${survivorGone(u, o).reason} Some of the groups it was to give have gone where that writer put them.`, inconsistent: true };
     }
     return undefined;
   };
@@ -479,6 +482,8 @@ export async function execute<T extends Record<string, unknown>>(
         if ('missing' in now) throw new Error('another writer deleted it');
         const restore = fieldRestore(written, prev, now.record);
         if (Object.keys(restore).length) await ctx.provider.update(u.id, restore as Partial<T>);
+        const moved = movedOn(written, prev, now.record);
+        if (moved) throw new Error(moved);
       });
       return true;
     }
@@ -700,6 +705,20 @@ function fieldRestore(written: FieldWrite, prev: Readonly<Record<string, unknown
     if (!sameData(now[field], next)) restore[field] = next;
   }
   return restore;
+}
+
+/**
+ * Whether another writer may have moved on what `written` put in the record as it is `now` (they renamed or merged the
+ * group): a group it put in is gone, and there is one it knows nothing of. The undo cannot tell that one from their own.
+ */
+function movedOn(written: FieldWrite, prev: Readonly<Record<string, unknown>>, now: Readonly<Record<string, unknown>>): string | undefined {
+  for (const { field, join } of written.checks) {
+    const [had, has] = [new Set(fieldGroups(prev[field])), new Set(fieldGroups(now[field]))];
+    const gone = join.filter((g) => !had.has(g) && !has.has(g));
+    const theirs = [...has].filter((g) => !had.has(g) && !join.includes(g));
+    if (gone.length && theirs.length) return `another writer took '${gone.join("', '")}' out of its '${field}' field and put in '${theirs.join("', '")}': check whether that belongs there`;
+  }
+  return undefined;
 }
 
 /**
