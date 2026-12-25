@@ -15,7 +15,7 @@ g.add('msg-1', 'work');
 g.add('msg-1', 'urgent'); // the same message, in two groups: not a copy
 
 g.otherLocations('msg-1'); // the groups it is in: work and urgent
-g.tree(); // the groups and their items as a tree, for any renderer
+g.tree({ expandAll: true }); // the groups and their items as rows of a tree, for any renderer
 g.undo(); // msg-1 is in work only
 ```
 

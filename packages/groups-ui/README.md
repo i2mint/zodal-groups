@@ -23,6 +23,6 @@ for (const row of toTreeRows(g, { expandAll: true, includeItems: true })) {
 //   msg-1 1
 ```
 
-An item that is in two groups has two rows: use `pathKey` as the key of a row, and `nodeId` for the selection.
+An item that is in two groups has two rows: use `key` as the key of a row, and `nodeId` for the selection.
 
 Part of the [zodal-groups](https://github.com/i2mint/zodal-groups) ecosystem.

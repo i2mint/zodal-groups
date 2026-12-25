@@ -22,7 +22,9 @@ const WHOLE = ['groups-core', 'groups-store-fs', 'groups-ui'];
 const errorsIn = (name: string): string[] => {
   const folder = join(packages, name);
   const readme = readFileSync(join(folder, 'README.md'), 'utf-8');
-  const examples = [...readme.matchAll(/^```(?:typescript|tsx?)\n(.*?)^```/gms)].filter(([, code]) => /^import /m.test(code!) && !code!.includes('…')); // not an abridged one
+  const blocks = [...readme.matchAll(/^```(?:typescript|tsx?)\n(.*?)^```/gms)];
+  if (WHOLE.includes(name)) expect(blocks[0]?.[1], 'the first example brings its own imports').toMatch(/^import /);
+  const examples = blocks.filter(([, code]) => /^import /m.test(code!) && !code!.includes('…')); // not an abridged one
   const files = new Map(examples.map(([, code], i) => [join(folder, `README.${i}.tsx`), code!]));
   const options: ts.CompilerOptions = {
     strict: true, noEmit: true, skipLibCheck: true, jsx: ts.JsxEmit.ReactJSX, target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ESNext, moduleResolution: ts.ModuleResolutionKind.Bundler,

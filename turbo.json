@@ -3,6 +3,7 @@
   "tasks": {
     "build": { "dependsOn": ["^build"], "outputs": ["dist/**"] },
     "test": { "dependsOn": ["build"] },
+    "@zodal/groups-ui#test": { "dependsOn": ["build"], "inputs": ["$TURBO_DEFAULT$", "../*/README.md", "../*/src/**"] },
     "lint": {},
     "typecheck": { "dependsOn": ["^build"] }
   }
