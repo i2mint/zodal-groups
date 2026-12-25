@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { createMemoryGroupStore, edgeId, makeEdge, nodeId } from '@zodal/groups-core';
+import { createMemoryGroupStore, edgeId, makeEdge, nodeId, type GroupStore } from '@zodal/groups-core';
 import { createInMemoryProvider, type DataProvider } from '@zodal/store';
 import { defineTaggedCollection } from '../src/index.js';
 import { interceptStore, type Item } from './helpers.js';
@@ -22,6 +22,8 @@ const overJson = (inner: DataProvider<Item>) => {
   return { provider, sent };
 };
 const spaces = { tags: { edges: { embedded: 'tags' } } } as const;
+const memoryOf = (group: string, id = 'b') => createMemoryGroupStore({ edges: [makeEdge(nodeId(group), nodeId(id), { id: edgeId(`${group}>${id}`) })] });
+const both = (g: GroupStore) => ({ ...spaces, folders: { edges: { embedded: 'folders' } }, g: { edges: g } }) as const;
 const failing = (then: () => Promise<unknown>) =>
   interceptStore(createMemoryGroupStore({ edges: [makeEdge(nodeId('q'), nodeId('b'), { id: edgeId('q>b') })] }), async () => { await then(); throw new Error('disk full'); });
 
@@ -119,6 +121,95 @@ describe('a record without the field, over JSON', () => {
     isReverting = true;
     expect((await tc.revert(merged.inverse)).ok).toBe(false);
     expect([...(await inner.getOne('a')).tags!].sort()).toEqual(['theirs', 'x']);
+  });
+
+  /** `a` was given a tag, its first, and a folder; now that is reverted, over a provider that `wrap` changes. */
+  const reverted = async (wrap: (provider: DataProvider<Item>, inner: DataProvider<Item>) => DataProvider<Item>, { store }: { store?: 'fails' } = {}) => {
+    const inner = createInMemoryProvider<Item>([{ id: 'a', title: 'A', folders: ['f'] }, { id: 'b', title: 'B', tags: ['x'], folders: ['g'] }]);
+    let provider = overJson(inner).provider;
+    const merged = await defineTaggedCollection<Item>({ provider, spaces: both(memoryOf('q')) }).mergeItems('b', 'a');
+    expect(merged.ok).toBe(true);
+    provider = wrap(provider, inner);
+    const g = store ? interceptStore(memoryOf('q', 'a'), () => { throw new Error('disk full'); }) : memoryOf('q', 'a');
+    const inverse = JSON.parse(JSON.stringify(merged.inverse)) as typeof merged.inverse;
+    const r = await defineTaggedCollection<Item>({ provider, spaces: both(g), retryDelayMs: 0 }).revert(inverse);
+    return { r, a: await inner.getOne('a').catch(() => undefined) };
+  };
+
+  it.each([['before', false], ['after', true]])('an update that throws %s it landed is not sent again over a folder that another writer adds', async (_, isLanded) => {
+    let writes = 0;
+    const { r, a } = await reverted((p, inner) => ({ ...p, update: async (id, patch) => {
+      if (writes++) return p.update(id, patch);
+      if (isLanded) await p.update(id, patch);
+      await inner.update('a', { folders: [...(await inner.getOne('a')).folders!, 'theirs'] });
+      throw new Error('timeout');
+    } }));
+    expect(a!.folders).toContain('theirs');
+    expect(r.ok).toBe(isLanded);
+  });
+
+  it('emptied in the order the space asks for', async () => {
+    const inner = createInMemoryProvider<Item>([{ id: 'a', title: 'A' }]);
+    const { provider } = overJson(inner);
+    const beside: DataProvider<Item> = { ...provider, update: async (id, patch) => { const r = await provider.update(id, patch); if (!(patch as Item).tags) await inner.update(id, { tags: ['x', 'z', 'm'] }); return r; } };
+    const tc = defineTaggedCollection<Item>({ provider: beside, spaces: { tags: { edges: { embedded: 'tags', order: 'sorted' } } } });
+    expect((await tc.revert((await tc.tag(['a'], 'x')).inverse)).failed).toEqual([]);
+    expect((await inner.getOne('a')).tags).toEqual(['m', 'z']);
+  });
+
+  /** A revert whose store write fails, so that it is undone: `then` is told of the first update of that undo. */
+  const undoneRevert = (then: (p: DataProvider<Item>, inner: DataProvider<Item>, send: () => Promise<Item>) => Promise<Item>) => {
+    let isUndoing = false;
+    return reverted((p, inner) => ({ ...p,
+      update: async (id, patch) => { if ((patch as Item).tags?.length) { isUndoing = true; return then(p, inner, () => p.update(id, patch)); } return p.update(id, patch); },
+      getOne: async (id) => { if (isUndoing && offline) throw new Error('offline'); return p.getOne(id); },
+      getList: async (q) => { if (isUndoing && offline) throw new Error('offline'); return p.getList(q); },
+    }), { store: 'fails' });
+  };
+  let offline = false;
+
+  it('an undone revert gives the tag back in the order it had', async () => {
+    const { r, a } = await undoneRevert((_p, _inner, send) => send());
+    expect(r.ok).toBe(false);
+    expect(r.failed.some((f) => f.inconsistent)).toBe(false);
+    expect([a!.tags, a!.folders]).toEqual([['x'], ['f', 'g']]);
+  });
+
+  it('also when another writer had put its tags in another order since', async () => {
+    const inner = createInMemoryProvider<Item>([{ id: 'a', title: 'A' }, { id: 'b', title: 'B', tags: ['x', 'y', 'w'] }]);
+    const { provider } = overJson(inner);
+    const merged = await defineTaggedCollection<Item>({ provider, spaces: { ...spaces, g: { edges: memoryOf('q') } } }).mergeItems('b', 'a');
+    expect(merged.ok).toBe(true);
+    await inner.update('a', { tags: ['w', 'y', 'x'] });
+    const g = interceptStore(memoryOf('q', 'a'), () => { throw new Error('disk full'); });
+    const r = await defineTaggedCollection<Item>({ provider, spaces: { ...spaces, g: { edges: g } }, retryDelayMs: 0 }).revert(JSON.parse(JSON.stringify(merged.inverse)) as typeof merged.inverse);
+    expect(r.ok).toBe(false);
+    expect((await inner.getOne('a')).tags).toEqual(['w', 'y', 'x']);
+  });
+
+  it('that does not land, or cannot be read back, is reported', async () => {
+    const ignored = await undoneRevert((p) => p.getOne('a'));
+    expect(ignored.r.failed.map((f) => f.reason).join()).toMatch(/its 'tags' field still does not hold/);
+    offline = true;
+    try {
+      const unread = await undoneRevert((_p, _inner, send) => send());
+      expect(unread.r.failed.find((f) => f.id === 'a')).toMatchObject({ inconsistent: true, reason: expect.stringMatching(/reading it back failed: offline/) as unknown });
+    } finally { offline = false; }
+  });
+
+  it('of a record that another writer deletes meanwhile is reported', async () => {
+    const { r, a } = await undoneRevert(async (_p, inner, send) => { await inner.delete('a'); return send(); });
+    expect(a).toBeUndefined();
+    expect(r.failed.map((f) => f.reason).join()).toMatch(/another writer deleted it/);
+    expect(r.failed.some((f) => f.inconsistent)).toBe(true);
+  });
+
+  it('a tag renamed meanwhile is reported, and the other field is put right all the same', async () => {
+    const inner = createInMemoryProvider<Item>([{ id: 'a', title: 'A', folders: ['f'] }, { id: 'b', title: 'B', tags: ['x'], folders: ['g'] }]);
+    const g = interceptStore(memoryOf('q'), async () => { await inner.update('a', { tags: ['n'] }); throw new Error('disk full'); });
+    const r = await defineTaggedCollection<Item>({ provider: overJson(inner).provider, spaces: both(g), retryDelayMs: 0 }).mergeItems('b', 'a');
+    expect(r.failed.some((f) => f.inconsistent)).toBe(true);
+    expect(await inner.getOne('a')).toMatchObject({ tags: ['n'], folders: ['f'] });
   });
 
   it('a restore that does not land is reported', async () => {

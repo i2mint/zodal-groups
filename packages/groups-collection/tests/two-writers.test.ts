@@ -4,7 +4,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { compareOrder, createMemoryGroupStore, deleteNodeDelta, edgeId, edgesOf, makeEdge, nodeId, PROFILES, type EdgeDelta, type GroupStore } from '@zodal/groups-core';
+import { compareOrder, createGroupSpace, createMemoryGroupStore, deleteNodeDelta, edgeId, edgesOf, makeEdge, nodeId, PROFILES, type EdgeDelta, type GroupStore } from '@zodal/groups-core';
 import { createInMemoryProvider } from '@zodal/store';
 import { fitUndo } from '../src/delta.js';
 import { defineTaggedCollection } from '../src/index.js';
@@ -502,10 +502,10 @@ describe('undoing a half-done operation: ranks, rules and groups that went (#97)
 
   type Edges = ReturnType<typeof edge>[];
   /** `mergeItems('a', 'd')` undone, after they merged `old` into `y`, or deleted it: what is said of `old`. */
-  const saidOfOld = async (first: Edges, how: 'merge' | 'delete', profile: 'polyhierarchy' | typeof ranked = 'polyhierarchy') => {
+  const saidOfOld = async (first: Edges, how: 'merge' | 'delete' | ((other: Awaited<ReturnType<typeof elsewhere>>) => Promise<{ ok: boolean }>), profile: 'polyhierarchy' | typeof ranked = 'polyhierarchy') => {
     const { tc, first: store } = await half({ profile, first, second: [edge('q', 'a')], meanwhile: async (s) => {
       const other = await elsewhere(s);
-      expect((await (how === 'merge' ? other.mergeGroups('old', 'y') : other.deleteGroup('old'))).ok).toBe(true);
+      expect((await (typeof how === 'function' ? how(other) : how === 'merge' ? other.mergeGroups('old', 'y') : other.deleteGroup('old'))).ok).toBe(true);
     } });
     const r = await tc.mergeItems('a', 'd');
     expect(r.ok).toBe(false);
@@ -528,6 +528,39 @@ describe('undoing a half-done operation: ranks, rules and groups that went (#97)
     expect((await saidOfOld([...own, edge('old', 'c'), edge('old', 'b'), edge('y', 'b')], 'delete')).said).toEqual([]);
     expect((await saidOfOld([...own, edge('old', 'c'), edge('old', 'b'), edge('y', 'b')], 'merge')).said).toEqual(['d']);
     expect((await saidOfOld(own, 'delete')).said).toEqual(['d']);
+  });
+
+  it('nor the only member of a group that was renamed, or merged into a third one', async () => {
+    const own = [edge('y', 'a'), edge('old', 'd'), edge('z', 'c')];
+    expect(await saidOfOld(own, (other) => other.renameGroup('old', 'new', { by: 'id' }))).toEqual({ said: [], d: ['new'] });
+    expect(await saidOfOld(own, (other) => other.mergeGroups('old', 'z'))).toEqual({ said: [], d: ['z'] });
+  });
+
+  it('merged into this one, and the item given another group as well: said', async () => {
+    const own = [edge('y', 'a'), edge('old', 'd'), edge('old', 'c')];
+    expect((await saidOfOld(own, async (other) => { await other.mergeGroups('old', 'y'); return other.tag(['d'], 'z'); })).said).toEqual(['d']);
+  });
+
+  it('nor one that they took out of it themselves', async () => {
+    const own = [edge('y', 'a'), edge('old', 'd'), edge('old', 'c')];
+    expect((await saidOfOld(own, async (other) => { await other.mergeGroups('old', 'y'); return other.untag(['d'], 'y'); })).said).toEqual([]);
+  });
+
+  it('is said once for each group, in linear time', () => {
+    const [mine, own] = ['y', 'old'].map((g) => Array.from({ length: 2000 }, (_, i) => edge(`${g}${i}`, 'd')));
+    const left = createGroupSpace({ profile: 'polyhierarchy', edges: [...mine!, ...own!] });
+    const started = performance.now();
+    const said = fitUndo({ removed: mine!.map((e) => e.id) }, { left, now: createGroupSpace({ profile: 'polyhierarchy', edges: mine! }), gone: new Set() }).leftOut;
+    expect(said).toHaveLength(2000);
+    expect(performance.now() - started).toBeLessThan(2000); // four million entries before
+  });
+
+  it('also where this write gave it a rank in its own group', () => {
+    const was = [edge('y', 'd'), edge('old', 'd', { order: 'V' })];
+    const left = createGroupSpace({ profile: 'polyhierarchy', edges: was });
+    const now = createGroupSpace({ profile: 'polyhierarchy', edges: [was[0]!] });
+    const { leftOut } = fitUndo({ removed: was.map((e) => e.id), added: [edge('old', 'd')] }, { left, now, gone: new Set() });
+    expect(leftOut.filter((l) => /it was in 'old'/.test(l.reason))).toHaveLength(1);
   });
 
   it('an item whose own group was deleted, not merged, is no trouble', async () => {

@@ -415,10 +415,10 @@ export async function execute<T extends Record<string, unknown>>(
     const first = await send(write.patch);
     if (!('record' in first.found)) return first;
     const { record } = first.found;
-    const left = lostIn(record, write).filter(({ field }) => write.patch[field] === undefined);
-    if (!left.length) return first;
-    const emptied = Object.fromEntries(left.map(({ field, leave, order }) => [field, nextField(record[field], new Set(leave), [], order)]));
-    return send(first.threw ? { ...write.patch, ...emptied } : emptied);
+    const lost = lostIn(record, write);
+    // Where a field that was sent did not land either, the write failed, or another writer came between: not sent again.
+    if (!lost.length || lost.some(({ field }) => write.patch[field] !== undefined)) return first;
+    return send(Object.fromEntries(lost.map(({ field, leave, order }) => [field, nextField(record[field], new Set(leave), [], order)])));
   };
 
   /**
@@ -511,8 +511,9 @@ export async function execute<T extends Record<string, unknown>>(
         const restore = fieldRestore(written, prev, now.record);
         if (restore.checks.length) {
           const { found: after, threw: failure } = await writeFields(u.id, restore);
-          if ('error' in after) throw after.error;
-          const [left] = 'record' in after ? lostIn(after.record, restore) : [];
+          if ('error' in after) throw new Error(`reading it back failed: ${message(after.error)}`);
+          if ('missing' in after) throw new Error('another writer deleted it');
+          const [left] = lostIn(after.record, restore);
           if (left) throw failure?.error ?? new Error(`its '${left.field}' field still does not hold what it did`);
         }
         const moved = movedOn(written, prev, now.record);
@@ -753,7 +754,9 @@ function fieldRestore(written: FieldWrite, prev: Readonly<Record<string, unknown
   for (const { field, join, leave, order } of written.checks) {
     const had = new Set(fieldGroups(prev[field]));
     const [out, back] = [join.filter((g) => !had.has(g)), leave.filter((g) => had.has(g))];
-    const next = sameData(now[field], written.patch[field]) ? prev[field] : nextField(now[field], new Set(out), back, order);
+    // Taken away, and emptied where the provider cannot do that (`writeFields`).
+    const isEmptied = written.patch[field] === undefined && Array.isArray(now[field]) && !(now[field] as unknown[]).length;
+    const next = isEmptied || sameData(now[field], written.patch[field]) ? prev[field] : nextField(now[field], new Set(out), back, order);
     if (sameData(now[field], next)) continue;
     patch[field] = next;
     checks.push({ field, join: back, leave: out, order });
