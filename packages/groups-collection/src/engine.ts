@@ -535,8 +535,10 @@ export async function execute<T extends Record<string, unknown>>(
     let checked = validate(rt);
     // The refusal may come from our last view of the store, not the store. So may "nothing to do": with nothing
     // written, no conflict would show what another writer did since. Look again before answering either.
+    // A record that is to be deleted was read after the store, also when this operation read it: they may have come between.
     const isAboutNothing = groupLevel && plan.subject === undefined;
-    if (rt.mode === 'store' && !rt.justRead && !isAboutNothing && (checked.all || checked.dropped.length || checked.nothing)) {
+    const isOld = !rt.justRead || units.some((u) => u.record?.op === 'delete');
+    if (rt.mode === 'store' && isOld && !isAboutNothing && (checked.all || checked.dropped.length || checked.nothing)) {
       await loadStore(rt);
       checked = validate(rt);
     }

@@ -95,6 +95,94 @@ describe('nothing to do in the old view, but there is in the store', () => {
   });
 });
 
+describe('the first operation of a tab, which loads and then reads the record', () => {
+  /** They put `a` in `y` right after its record was first read. */
+  const first = async () => {
+    const store = createMemoryGroupStore({ profile: 'polyhierarchy', edges: [edge('x', 'b')] });
+    const inner = createInMemoryProvider<Item>(items());
+    let isDone = false;
+    const provider = { ...inner, getOne: async (id: string) => { const r = await inner.getOne(id); if (id === 'a' && !isDone) { isDone = true; await store.apply({ added: [edge('y', 'a')] }); } return r; } };
+    return { store, tc: defineTaggedCollection<Item>({ provider, spaces: { g: { edges: store } }, retryDelayMs: 0 }) };
+  };
+
+  it('deleteItem leaves no membership behind', async () => {
+    const { store, tc } = await first();
+    expect((await tc.deleteItem('a')).ok).toBe(true);
+    expect(await members(store)).toEqual(['x>b']);
+  });
+
+  it('mergeItems takes theirs along', async () => {
+    const { store, tc } = await first();
+    expect((await tc.mergeItems('a', 'b')).ok).toBe(true);
+    expect(await members(store)).toEqual(['x>b', 'y>b']);
+  });
+
+  it('that is refused reads the store once', async () => {
+    let reads = 0;
+    const store = createMemoryGroupStore({ profile: 'polyhierarchy' });
+    const counted: GroupStore = { profile: store.profile, load: () => { reads += 1; return store.load(); }, apply: (...args) => store.apply(...args), getCapabilities: () => store.getCapabilities() };
+    const tc = defineTaggedCollection<Item>({ provider: createInMemoryProvider(items()), spaces: { g: { edges: counted } } });
+    expect((await tc.deleteGroup('nope')).failed.map((f) => f.code)).toEqual(['notFound']);
+    expect(reads).toBe(1);
+  });
+});
+
+describe('a name they made an alias since', () => {
+  /** They take `x` for another name of `todo`, and its members with it. */
+  const aliased = async (edges: Edge[], ordered = false) => {
+    const all = await setup(edges, { ordered });
+    const moved = edges.filter((e) => e.parent === 'x');
+    const r = await all.store.apply({ removed: moved.map((e) => e.id), added: [...moved.map((e) => ({ ...e, id: edgeId(`todo>${e.child}`), parent: N('todo') })), makeEdge(N('todo'), N('x'), { id: edgeId('alias'), kind: 'alias_of' })] });
+    if (!r.ok) throw new Error(r.violations[0]!.message);
+    const memberships = async () => (await members(all.store)).filter((m) => m !== 'todo>x' && m !== 'x>todo');
+    return { ...all, memberships };
+  };
+
+  it('bulkTag files under the group it stands for, and takes out of it', async () => {
+    const { one, memberships } = await aliased([edge('x', 'a')]);
+    expect((await one.bulkTag(['a'], { add: ['x'] })).ok).toBe(true);
+    expect(await memberships()).toEqual(['todo>a']);
+    expect((await one.bulkTag(['c'], { add: ['x'] })).ok).toBe(true);
+    expect(await memberships()).toEqual(['todo>a', 'todo>c']);
+  });
+
+  it('bulkTag, from a view that is old while there is something to write', async () => {
+    const { one, memberships } = await aliased([edge('x', 'a'), edge('w', 'c')]);
+    expect((await one.bulkTag(['c'], { add: ['x'], remove: ['w'], labels: { x: 'New' } })).ok).toBe(true);
+    expect(await memberships()).toEqual(['todo>a', 'todo>c']);
+  });
+
+  it('mergeGroups merges into the group it stands for', async () => {
+    const { one, memberships } = await aliased([edge('x', 'a'), edge('z', 'c')]);
+    expect((await one.mergeGroups('z', 'x')).ok).toBe(true);
+    expect(await memberships()).toEqual(['todo>a', 'todo>c']);
+  });
+
+  it('moveInGroup finds the member there', async () => {
+    const { store, one } = await aliased([edge('x', 'a', { order: 'V' }), edge('x', 'b', { order: 'W' })], true);
+    expect((await one.moveInGroup('b', 'x', { before: 'a' })).failed).toEqual([]);
+    const now = [...(await store.load()).edges.values()].filter((e) => e.order !== undefined).sort((p, q) => (p.order! < q.order! ? -1 : 1));
+    expect(now.map((e) => e.child)).toEqual(['b', 'a']);
+  });
+});
+
+describe('a place beside a member they took out since', () => {
+  it.each(['moveInGroup', 'tag'] as const)('%s is refused, as with a fresh view', async (operation) => {
+    const { store, one, two } = await setup([edge('x', 'a', { order: 'V' }), edge('x', 'b', { order: 'W' })], { ordered: true });
+    await two.untag(['b'], 'x');
+    const r = await (operation === 'tag' ? one.tag(['c'], 'x', { position: { before: 'b' } }) : one.moveInGroup('a', 'x', { after: 'b' }));
+    expect(r.ok).toBe(false);
+    expect(r.failed).toEqual([{ id: operation === 'tag' ? 'c' : 'a', code: 'notFound', reason: "'b' is not in 'x', so nothing can be placed next to it." }]);
+    expect(await members(store)).toEqual(['x>a']);
+  });
+});
+
+it('setRule to none leaves a group that is nothing else, and had none', async () => {
+  const { store, one } = await setup([], { nodes: [{ id: N('bare') }] });
+  expect((await one.setRule('bare', null)).ok).toBe(true);
+  expect((await store.load()).nodes.has(N('bare'))).toBe(true);
+});
+
 describe('renameGroup by id to one they have made since', () => {
   const nodes: Node[] = [{ id: N('old'), label: 'Old', payload: { colour: 'red' }, family: EXCLUSIVE }];
 

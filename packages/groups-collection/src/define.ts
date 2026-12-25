@@ -222,7 +222,7 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
 
   /**
    * New memberships of `group`. In an ordered space each gets a rank: at the end, or — with
-   * `position` — just before/after a member (if that member is gone by now, at the end).
+   * `position` — just before/after a member.
    */
   const tagDelta = (
     rt: SpaceRuntime,
@@ -309,6 +309,17 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     if ((position.before === undefined) === (position.after === undefined)) {
       throw new Error('A position needs exactly one of `before` or `after`.');
     }
+  };
+
+  /** The membership of `id` in `group`, if any: an `excludes` edge (D36) or an alias is none (#66). */
+  const memberEdge = (space: GroupSpace, group: string, id: string): Edge | undefined =>
+    edgesOf(space, nodeId(group)).find((e) => e.child === id && isMembershipKind(space.profile, e.kind));
+
+  /** Refuses a place beside something that is not in the group. */
+  const checkAnchor = (space: GroupSpace, group: string, position: Position | undefined): void => {
+    const anchor = position?.before ?? position?.after;
+    if (anchor === undefined || memberEdge(space, group, anchor)) return;
+    throw new Refusal('notFound', `'${anchor}' is not in '${group}', so nothing can be placed next to it.`, anchor);
   };
 
   /** Memberships only: an associative link (`related`, a custom `membership: false` kind) is not "in the group" and stays. */
@@ -439,16 +450,17 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
         const group = canonical(rt, alias);
         const kind = checkKind(rt, opts.kind);
         checkPosition(rt, opts.position);
-        const anchor = opts.position?.before ?? opts.position?.after;
-        if (anchor !== undefined && !edgesOf(rt.current, nodeId(group)).some((e) => e.child === anchor && isMembershipKind(rt.current.profile, e.kind))) {
-          return refuse(anchor, 'notFound', `'${anchor}' is not in '${group}', so nothing can be placed next to it.`);
-        }
+        checkAnchor(rt.current, group, opts.position);
         return {
           operation: 'tag',
           units: units(ids),
           spaces: [rt],
           // Resolved again on the space the write is built on: a retry after a conflict sees new aliases.
-          build: (r, space, live) => tagDelta(r, space, live, resolveAlias(space, nodeId(alias)), kind, opts.position),
+          build: (r, space, live) => {
+            const g = resolveAlias(space, nodeId(alias));
+            checkAnchor(space, g, opts.position);
+            return tagDelta(r, space, live, g, kind, opts.position);
+          },
         };
       });
     },
@@ -465,40 +477,43 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
       return run('bulkTag', [change?.space], () => {
         const rt = runtime(change.space);
         const kind = checkKind(rt, change.kind);
-        const add = [...new Set((change.add ?? []).map((g) => canonical(rt, g)))];
-        const remove = [...new Set((change.remove ?? []).map((g) => canonical(rt, g)))];
-        const both = add.filter((g) => remove.includes(g));
-        if (both.length) throw new Error(`bulkTag: ${both.join(', ')} is both added and removed.`);
-        // Labels for groups this change creates. A label equal to the id says nothing new.
-        const labels = Object.entries(change.labels ?? {})
-          .map(([g, label]) => [canonical(rt, g), label] as const)
-          .filter(([g, label]) => label !== g && add.includes(g));
+        /** The change in terms of this view of the space: its aliases resolved. */
+        const changeIn = (space: GroupSpace) => {
+          const resolved = (groups: readonly string[] | undefined): string[] => [...new Set((groups ?? []).map((g) => resolveAlias(space, nodeId(g)) as string))];
+          const [add, remove] = [resolved(change.add), resolved(change.remove)];
+          const both = add.filter((g) => remove.includes(g));
+          if (both.length) throw new Error(`bulkTag: ${both.join(', ')} is both added and removed.`);
+          // Labels for groups this change creates. A label equal to the id says nothing new.
+          const labels = Object.entries(change.labels ?? {})
+            .map(([g, label]) => [resolveAlias(space, nodeId(g)) as string, label] as const)
+            .filter(([g, label]) => label !== g && add.includes(g));
+          return { add, remove, labels };
+        };
+        const { labels } = changeIn(rt.current);
         if (labels.length && rt.mode === 'embedded') {
           throw new Error(
             `bulkTag: space '${rt.name}' is embedded in the '${rt.field}' field, which stores ids, not labels ` +
               `(${labels.map(([g, l]) => `${g} → ${l}`).join(', ')}); make the id the label, or use a GroupStore space.`,
           );
         }
-        /** Label a group only when this change creates it: a label never renames an existing group. */
-        const labelDelta = (space: GroupSpace, live: readonly string[]): EdgeDelta => ({
-          upsertNodes: live.length
-            ? labels.filter(([g]) => !space.nodes.has(nodeId(g))).map(([g, label]) => ({ id: nodeId(g), label }))
-            : [],
-        });
         return {
           operation: 'bulkTag',
           units: units(ids),
           spaces: [rt],
-          build: (r, space, live) =>
-            collectEmptied(
+          build: (r, space, live) => {
+            const { add, remove, labels } = changeIn(space);
+            // Label a group only when this change creates it: a label never renames an existing group.
+            const created = live.length ? labels.filter(([g]) => !space.nodes.has(nodeId(g))) : [];
+            return collectEmptied(
               r,
               space,
               concatDeltas([
-                labelDelta(space, live),
+                { upsertNodes: created.map(([g, label]) => ({ id: nodeId(g), label })) },
                 ...add.map((g) => tagDelta(r, space, live, g, kind)),
                 ...remove.map((g) => untagDelta(r, space, live, g)),
               ]),
-            ),
+            );
+          },
         };
       });
     },
@@ -571,8 +586,13 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     mergeGroups(from, alias, opts = {}) {
       return run('mergeGroups', [opts.space], () => {
         const rt = runtime(opts.space);
-        const into = canonical(rt, alias);
-        if (from === into) throw new Error(`mergeGroups: cannot merge '${from}' into itself.`);
+        /** The group that takes the members, in this view of the space. */
+        const target = (space: GroupSpace): NodeId => {
+          const into = resolveAlias(space, nodeId(alias));
+          if (from === into) throw new Error(`mergeGroups: cannot merge '${from}' into itself.`);
+          return into;
+        };
+        target(rt.current);
         const f = groupIn(rt, rt.current, from).id;
         const refused = notAGroupRecord(rt, from, 'merging away');
         if (refused) return refused;
@@ -582,7 +602,10 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
           units: units(members),
           spaces: [rt],
           subject: from,
-          build: perMember((space) => rankMerge(rt, space, into, mergeDelta(space, groupIn(rt, space, from).id, nodeId(into), { mintId: mergeIds(rt, space, from) })), members),
+          build: perMember((space) => {
+            const into = target(space);
+            return rankMerge(rt, space, into, mergeDelta(space, groupIn(rt, space, from).id, into, { mintId: mergeIds(rt, space, from) }));
+          }, members),
         };
       });
     },
@@ -721,31 +744,26 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
     moveInGroup(id, alias, opts) {
       return run('moveInGroup', [opts?.space], () => {
         const rt = runtime(opts.space);
-        const group = canonical(rt, alias);
         const position: Position = opts.before !== undefined ? { before: opts.before } : { after: opts.after! };
         checkPosition(rt, { before: opts.before, after: opts.after } as Position);
         const anchor = (position.before ?? position.after)!;
-        const g = nodeId(group);
-        // Memberships only: an `excludes` edge (D36) or an alias says the item is NOT a ranked member (#66).
-        const member = (space: GroupSpace, child: string) =>
-          edgesOf(space, g).find((e) => e.child === child && isMembershipKind(space.profile, e.kind));
-        const memberOrRefuse = (space: GroupSpace): Edge => {
-          const edge = member(space, id);
+        /** The member to move and its group, in this view of the space. */
+        const memberIn = (space: GroupSpace): { group: string; edge: Edge } => {
+          const group = resolveAlias(space, nodeId(alias));
+          const edge = memberEdge(space, group, id);
           if (!edge) throw new Refusal('notFound', `'${id}' is not in '${group}'.`, id);
-          return edge;
+          checkAnchor(space, group, position);
+          return { group, edge };
         };
-        memberOrRefuse(rt.current);
+        memberIn(rt.current);
         if (anchor === id) return done(id);
-        if (!member(rt.current, anchor)) {
-          return refuse(anchor, 'notFound', `'${anchor}' is not in '${group}', so nothing can be placed next to it.`);
-        }
         return {
           operation: 'moveInGroup',
           units: units([id]),
           spaces: [rt],
           build: (_r, space, ids) => {
             if (!ids.length) return {};
-            const edge = memberOrRefuse(space);
+            const { group, edge } = memberIn(space);
             const { ordered, reranked } = ranking(space, group, new Set([edge.child as string]));
             const [lo, hi] = slot(ordered, position);
             // Same edge, new rank: removed and re-added under its id, so the inverse restores it exactly.
