@@ -151,13 +151,19 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
       const used = spaces.map((name) => runtime(name));
       for (const rt of used) rt.justRead = false;
       await ensureLoaded(used);
-      let planned = planOrRefuse(makePlan);
-      const old = 'ok' in planned ? used.filter((rt) => rt.mode === 'store' && !rt.justRead) : [];
-      if (old.length) {
+      const old = used.filter((rt) => rt.mode === 'store' && !rt.justRead);
+      let planned: Plan<T> | OperationResult<T> | undefined;
+      try {
+        planned = planOrRefuse(makePlan);
+      } catch (e) {
+        if (!old.length) throw e;
+      }
+      if (old.length && (!planned || 'ok' in planned)) {
         // Refused, or done already, by our last view of the store: look again before saying so.
         for (const rt of old) await loadStore(rt);
-        planned = planOrRefuse(makePlan);
+        planned = undefined;
       }
+      planned ??= planOrRefuse(makePlan);
       if ('ok' in planned) return planned;
       const unread = planned.spaces.find((rt) => !used.includes(rt));
       if (unread) throw new Error(`${operation}: space '${unread.name}' was not read first (a bug in this package).`);
@@ -673,7 +679,8 @@ export function defineTaggedCollection<T extends Record<string, unknown>>(
           operation: 'setRule',
           units: [],
           spaces: [rt],
-          subject: canonical(rt, group),
+          // Asked for after the write: by the view it was built on.
+          get subject() { return canonical(rt, group); },
           // Resolved again on the space the write is built on: a retry after a conflict sees new aliases.
           build: (_r, space) => {
             const g = resolveAlias(space, nodeId(group));

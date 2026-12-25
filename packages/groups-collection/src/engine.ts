@@ -391,7 +391,7 @@ export async function execute<T extends Record<string, unknown>>(
       }
       const left = given.filter((g) => g.rt.current.edges.has(g.id));
       if (left.length === given.length) return survivorGone(u, o);
-      if (left.length) return { ...survivorGone(u, o), reason: `${survivorGone(u, o).reason} Some of the groups it was to give have gone where that writer put them.`, inconsistent: true };
+      if (left.length) return { ...survivorGone(u, o), reason: `${survivorGone(u, o).reason} Some of the groups it was to give may have gone where that writer put them.`, inconsistent: true };
     }
     return undefined;
   };
@@ -560,8 +560,22 @@ export async function execute<T extends Record<string, unknown>>(
   }
 
   // 4. store writes, retried on conflict ────────────────────────────────────
+  /** Read the space again and validate the operation on it; false when that ends the operation. */
+  const lookAgain = async (rt: SpaceRuntime, unread: (e: unknown) => FailureInfo): Promise<boolean> => {
+    try {
+      await loadStore(rt);
+    } catch (e) {
+      await abandonAll(unread(e));
+      return false;
+    }
+    const { dropped, all } = validate(rt);
+    if (all) await abandonAll(all);
+    else if (dropped.length) await abandon(dropped);
+    return !all;
+  };
   for (const rt of plan.spaces) {
     if (rt.mode !== 'store') continue;
+    let hasLooked = false;
     for (let retries = 0; !nothingLeft(); ) {
       const built = build(rt, ids());
       if ('error' in built) {
@@ -569,7 +583,13 @@ export async function execute<T extends Record<string, unknown>>(
         break;
       }
       const delta = built.delta;
-      if (isEmptyDelta(delta)) break;
+      if (isEmptyDelta(delta)) {
+        // No write, so no conflict that shows what another writer gave a record until it was deleted: look once more.
+        if (hasLooked || !units.some((u) => u.record?.op === 'delete')) break;
+        hasLooked = true;
+        if (await lookAgain(rt, (e) => ({ code: 'storeWrite', reason: `Space '${rt.name}': reading it again after the delete failed: ${message(e)}` }))) continue;
+        break;
+      }
       const out = await commit(rt, delta);
       if (out.kind === 'ok') {
         applied.push({ rt, delta, inverse: out.inverse, before: out.before, owners: new Set(ids()), compensated: new Set() });
@@ -597,23 +617,13 @@ export async function execute<T extends Record<string, unknown>>(
       }
       // Someone else wrote: back off, rebuild from the operation's intent on the fresh state, re-validate.
       await backoff(ctx.retryDelayMs, retries - 1);
-      try {
-        await loadStore(rt);
-      } catch (e) {
-        const refusal = out.kind === 'conflict' ? 'another writer changed the store' : `the store refused the write (${violationFailure(out.violations).reason})`;
-        await abandonAll({
-          code: 'storeWrite',
-          reason: `Space '${rt.name}': ${refusal}, and reading it again to retry failed: ${message(e)}`,
-          violations: out.violations,
-        });
-        break;
-      }
-      const { dropped, all } = validate(rt);
-      if (all) {
-        await abandonAll(all);
-        break;
-      }
-      if (dropped.length) await abandon(dropped);
+      const refusal = out.kind === 'conflict' ? 'another writer changed the store' : `the store refused the write (${violationFailure(out.violations).reason})`;
+      const unread = (e: unknown): FailureInfo => ({
+        code: 'storeWrite',
+        reason: `Space '${rt.name}': ${refusal}, and reading it again to retry failed: ${message(e)}`,
+        violations: out.violations,
+      });
+      if (!(await lookAgain(rt, unread))) break;
     }
   }
 
@@ -723,13 +733,16 @@ function fieldRestore(written: FieldWrite, prev: Readonly<Record<string, unknown
 
 /**
  * Whether another writer may have moved on what `written` put in the record as it is `now` (they renamed or merged the
- * group): a group it put in is gone, and there is one it knows nothing of. The undo cannot tell that one from their own.
+ * group), or wrote over it: a group it put in is gone, and there is one it knows nothing of, or another one it put in.
+ * The undo cannot tell the first from their own; and the second, which it takes out, they may have put in too.
  */
 function movedOn(written: FieldWrite, prev: Readonly<Record<string, unknown>>, now: Readonly<Record<string, unknown>>): string | undefined {
   for (const { field, join } of written.checks) {
     const [had, has] = [new Set(fieldGroups(prev[field])), new Set(fieldGroups(now[field]))];
     const gone = join.filter((g) => !had.has(g) && !has.has(g));
     const theirs = [...has].filter((g) => !had.has(g) && !join.includes(g));
+    const ours = join.filter((g) => !had.has(g) && has.has(g));
+    if (gone.length && !theirs.length && ours.length) return `another writer took '${gone.join("', '")}' out of its '${field}' field, and may have put in '${ours.join("', '")}', which this took out: check whether that belongs there`;
     if (gone.length && theirs.length) return `another writer took '${gone.join("', '")}' out of its '${field}' field and put in '${theirs.join("', '")}': check whether that belongs there`;
   }
   return undefined;

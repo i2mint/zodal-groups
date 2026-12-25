@@ -85,8 +85,8 @@ describe('a record is deleted while another writer puts it in a group (#93)', ()
     expect(before).toBeGreaterThan(0);
     expect((await tc.tag(['c'], 'x')).ok).toBe(true);
     expect(loads).toBe(before);
-    expect((await tc.deleteItem('b')).ok).toBe(true); // in no group: that is asked of the store, once
-    expect(loads).toBe(before + 1);
+    expect((await tc.deleteItem('b')).ok).toBe(true); // in no group: that is asked of the store before its record is deleted, and after
+    expect(loads).toBe(before + 2);
   });
 });
 
